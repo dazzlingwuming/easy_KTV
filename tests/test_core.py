@@ -40,6 +40,7 @@ from ktv_lab.separation import (
 from ktv_lab.webapp import (
     DemoState,
     KtvRequestHandler,
+    _collect_storage_summary,
     _detect_lan_ipv4,
 )
 
@@ -343,6 +344,29 @@ class ChunkingTests(unittest.TestCase):
 
 
 class WebPrototypeStateTests(unittest.TestCase):
+    def test_storage_summary_uses_actual_library_files_and_disk_usage(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            library = Path(temporary) / "library"
+            song_directory = library / "bili-test-p1"
+            song_directory.mkdir(parents=True)
+            (song_directory / "source_video_80_avc.m4s").write_bytes(b"v" * 13)
+            (song_directory / "source_audio_30280.m4s").write_bytes(b"a" * 7)
+            (song_directory / "manifest.json").write_bytes(b"{}")
+            with patch(
+                "ktv_lab.webapp.shutil.disk_usage",
+                return_value=SimpleNamespace(total=1_000, used=400, free=600),
+            ):
+                summary = _collect_storage_summary(library)
+
+        self.assertEqual(summary["totalBytes"], 1_000)
+        self.assertEqual(summary["freeBytes"], 600)
+        self.assertEqual(summary["usedBytes"], 400)
+        self.assertEqual(summary["videoBytes"], 13)
+        self.assertEqual(summary["audioBytes"], 7)
+        self.assertEqual(summary["libraryOtherBytes"], 2)
+        self.assertEqual(summary["libraryBytes"], 22)
+        self.assertEqual(summary["cachedSongCount"], 1)
+
     def test_lan_address_detection_ignores_loopback_and_link_local(self) -> None:
         with patch(
             "ktv_lab.webapp.socket.gethostbyname_ex",

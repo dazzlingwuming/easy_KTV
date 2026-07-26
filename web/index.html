@@ -309,16 +309,24 @@
           </div>
           <div class="storage-card">
             <div class="storage-visual" aria-hidden="true">
-              <div class="storage-ring"><strong>68%</strong><span>可用空间</span></div>
+              <div class="storage-ring" id="storageRing">
+                <strong id="storageFreePercent">—</strong><span>可用空间</span>
+              </div>
             </div>
             <div class="storage-copy">
               <span class="section-kicker">本机存储</span>
-              <h2>42.8 GB 可用</h2>
-              <p>已缓存 86 首 · 视频 18.4 GB · KTV 音轨 9.7 GB</p>
-              <div class="storage-bar"><i></i><i></i><i></i></div>
+              <h2 id="storageAvailable">正在读取存储信息…</h2>
+              <p id="storageDetails">连接本机服务后显示实际曲库与可用空间。</p>
+              <div class="storage-bar" id="storageBar" aria-hidden="true">
+                <i class="storage-video" id="storageVideoSegment"></i>
+                <i class="storage-audio" id="storageAudioSegment"></i>
+                <i class="storage-other" id="storageOtherSegment"></i>
+                <i class="storage-free" id="storageFreeSegment"></i>
+              </div>
               <div class="storage-legend">
                 <span><i class="legend-video"></i> 视频</span>
                 <span><i class="legend-audio"></i> 音轨</span>
+                <span><i class="legend-other"></i> 其他已用</span>
                 <span><i class="legend-free"></i> 可用</span>
               </div>
             </div>

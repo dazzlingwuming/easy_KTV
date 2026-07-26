@@ -2615,6 +2615,10 @@ kbd {
 }
 
 .storage-ring {
+  --storage-video: 0%;
+  --storage-audio: 0%;
+  --storage-other: 0%;
+  --storage-free: 0%;
   position: relative;
   display: flex;
   width: 105px;
@@ -2625,7 +2629,12 @@ kbd {
   border-radius: 50%;
   background:
     radial-gradient(circle at center, #0d1b2b 57%, transparent 58%),
-    conic-gradient(var(--blue) 0 32%, var(--violet) 32% 48%, rgba(255, 255, 255, 0.07) 48% 100%);
+    conic-gradient(
+      var(--blue) 0 var(--storage-video),
+      var(--violet) var(--storage-video) calc(var(--storage-video) + var(--storage-audio)),
+      rgba(255, 255, 255, 0.07) calc(var(--storage-video) + var(--storage-audio)) calc(var(--storage-video) + var(--storage-audio) + var(--storage-other)),
+      rgba(255, 255, 255, 0.16) calc(var(--storage-video) + var(--storage-audio) + var(--storage-other)) 100%
+    );
   box-shadow: 0 16px 36px rgba(0, 0, 0, 0.2);
 }
 
@@ -2660,19 +2669,26 @@ kbd {
   border-radius: 6px;
 }
 
-.storage-bar i:nth-child(1) {
-  width: 22%;
+.storage-bar i {
+  display: block;
+  flex: 0 0 var(--storage-segment, 0%);
+  min-width: 0;
+}
+
+.storage-bar .storage-video {
   background: var(--blue);
 }
 
-.storage-bar i:nth-child(2) {
-  width: 12%;
+.storage-bar .storage-audio {
   background: var(--violet);
 }
 
-.storage-bar i:nth-child(3) {
-  flex: 1;
+.storage-bar .storage-other {
   background: rgba(255, 255, 255, 0.07);
+}
+
+.storage-bar .storage-free {
+  background: rgba(255, 255, 255, 0.16);
 }
 
 .storage-legend {
@@ -2701,6 +2717,10 @@ kbd {
 
 .legend-audio {
   background: var(--violet);
+}
+
+.legend-other {
+  background: rgba(255, 255, 255, 0.07);
 }
 
 .legend-free {

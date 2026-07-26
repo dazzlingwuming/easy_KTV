@@ -1,12 +1,15 @@
 # KTV 低配版：项目总览与交接文档
 
-更新日期：2026-07-25  
+更新日期：2026-07-26
 当前阶段：0.7；P0-B 持久化房间、P0-C 可恢复导入任务主干与 Web Bilibili 扫码登录已落地；真实 B站搜索/导入、SQLite、歌词、Web 双音轨播放器及房间同步已接通
 
 ## 下一阶段必读
 
-局域网手机点歌、主控会话、歌词推进和 MV 控件修正已在 0.7.2 落地；接手这些部分前请阅读
-[docs/LAN_AND_LYRIC_PLAYBACK_0_7_2_IMPLEMENTATION.md](docs/LAN_AND_LYRIC_PLAYBACK_0_7_2_IMPLEMENTATION.md)：不要将 `127.0.0.1` 误解为手机地址；歌词按两句一组稳定推进，不要恢复旧的交错替换显示。
+局域网手机点歌、主控会话、歌词滚动推进、真实存储信息和 MV 控件修正已在 0.7.3 落地；接手这些部分前请阅读
+[docs/LAN_LYRICS_STORAGE_0_7_3_IMPLEMENTATION.md](docs/LAN_LYRICS_STORAGE_0_7_3_IMPLEMENTATION.md)：不要将 `127.0.0.1` 误解为手机地址；歌词必须按单侧滚动替换推进，不要恢复整组切换或静态存储占位数字。
+
+机顶盒 APK 的可行性与实施顺序见
+[docs/ANDROID_TV_APK_FEASIBILITY.md](docs/ANDROID_TV_APK_FEASIBILITY.md)。当前 Windows/Python 原型不能直接变成可用 APK；应复用 Web 界面，并逐步迁移播放与本地存储到 Android 原生层。
 
 本文件记录 0.4 媒体闭环、0.5 房间状态、0.6 导入可靠性与 0.7 Web Bilibili 扫码登录实现。继续开发成熟 KTV 能力前，请先阅读
 [docs/NEXT_PHASE_MATURE_KTV_GAP_ANALYSIS.md](docs/NEXT_PHASE_MATURE_KTV_GAP_ANALYSIS.md)：

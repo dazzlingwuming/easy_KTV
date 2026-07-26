@@ -46,8 +46,9 @@ Bilibili DASH 音频 ─→ FFmpeg 统一为 44.1 kHz 双声道 WAV
 - 本地视频 + 原唱/伴奏双轨播放器、媒体 Range 请求和漂移校正
 
 当前仍是 Windows/Python 功能原型；固定 `03` 房间的持久化队列、导入的 Range 续传、取消/重试、
-重启恢复主干及曲库分页已实现。多房间管理和多客户端运营不在产品范围；仍待完成的是 build 启用/
-安全删除、磁盘清理治理、麦克风链路、升降调 DSP 和 Android Media3 播放器。
+重启恢复主干、曲库分页和真实存储显示已实现。多房间管理和多客户端运营不在产品范围；仍待完成的是 build 启用/
+安全删除、磁盘清理治理、麦克风链路、升降调 DSP 和 Android Media3 播放器。机顶盒 APK 的可行性与推荐迁移路线见
+[docs/ANDROID_TV_APK_FEASIBILITY.md](docs/ANDROID_TV_APK_FEASIBILITY.md)。
 
 ## 声屿 KTV 界面原型
 

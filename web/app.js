@@ -296,6 +296,7 @@
     bilibiliLoginPending: false,
     maxVideoHeight: readMaxVideoHeight(),
     tasks: demoTasks,
+    storage: null,
     activeView: "home",
     activeCategory: "all",
     activeArtistInitial: "all",
@@ -799,6 +800,90 @@
     return Number(match[1]) * (multipliers[match[2]] || 0);
   }
 
+  function formatStorageBytes(value) {
+    const bytes = Math.max(0, Number(value) || 0);
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let amount = bytes;
+    let unitIndex = 0;
+    while (amount >= 1024 && unitIndex < units.length - 1) {
+      amount /= 1024;
+      unitIndex += 1;
+    }
+    const digits = unitIndex === 0 || amount >= 100 ? 0 : 1;
+    return `${amount.toFixed(digits)} ${units[unitIndex]}`;
+  }
+
+  function storagePercentage(bytes, totalBytes) {
+    if (!(totalBytes > 0)) return "0%";
+    const percentage = Math.max(0, Math.min(100, Number(bytes) / totalBytes * 100));
+    return `${percentage.toFixed(3)}%`;
+  }
+
+  function setStorageSegments(segments) {
+    const ring = $("#storageRing");
+    ["video", "audio", "other", "free"].forEach((name) => {
+      const value = segments[name] || "0%";
+      ring?.style.setProperty(`--storage-${name}`, value);
+      const segment = $(`#storage${name[0].toUpperCase()}${name.slice(1)}Segment`);
+      segment?.style.setProperty("--storage-segment", value);
+    });
+  }
+
+  function renderStorage() {
+    const freePercent = $("#storageFreePercent");
+    const available = $("#storageAvailable");
+    const details = $("#storageDetails");
+    const summary = state.storage;
+    const totalBytes = Math.max(0, Number(summary?.totalBytes) || 0);
+    if (!totalBytes) {
+      setStorageSegments({});
+      if (freePercent) freePercent.textContent = "—";
+      if (available) {
+        available.textContent = state.apiAvailable
+          ? "暂时无法读取存储信息"
+          : "本机服务未连接";
+      }
+      if (details) {
+        details.textContent = "启动本机服务后会显示设备实际可用空间和曲库占用。";
+      }
+      return;
+    }
+
+    const freeBytes = Math.min(totalBytes, Math.max(0, Number(summary.freeBytes) || 0));
+    const usedBytes = Math.min(
+      totalBytes,
+      Math.max(0, Number(summary.usedBytes) || totalBytes - freeBytes)
+    );
+    const videoBytes = Math.min(usedBytes, Math.max(0, Number(summary.videoBytes) || 0));
+    const audioBytes = Math.min(
+      Math.max(0, usedBytes - videoBytes),
+      Math.max(0, Number(summary.audioBytes) || 0)
+    );
+    const otherBytes = Math.max(0, usedBytes - videoBytes - audioBytes);
+    const availablePercent = freeBytes / totalBytes * 100;
+    setStorageSegments({
+      video: storagePercentage(videoBytes, totalBytes),
+      audio: storagePercentage(audioBytes, totalBytes),
+      other: storagePercentage(otherBytes, totalBytes),
+      free: storagePercentage(freeBytes, totalBytes)
+    });
+    if (freePercent) freePercent.textContent = `${Math.round(availablePercent)}%`;
+    if (available) available.textContent = `${formatStorageBytes(freeBytes)} 可用`;
+    if (details) {
+      const songCount = Math.max(0, Number(summary.cachedSongCount) || 0);
+      details.textContent = `已缓存 ${songCount} 首 · 视频 ${formatStorageBytes(videoBytes)} · 音轨 ${formatStorageBytes(audioBytes)} · 其他已用 ${formatStorageBytes(otherBytes)}`;
+    }
+    const titles = {
+      video: `曲库视频：${formatStorageBytes(videoBytes)}`,
+      audio: `曲库音轨：${formatStorageBytes(audioBytes)}`,
+      other: `设备其他已用：${formatStorageBytes(otherBytes)}`,
+      free: `可用空间：${formatStorageBytes(freeBytes)}`
+    };
+    Object.entries(titles).forEach(([name, title]) => {
+      $(`#storage${name[0].toUpperCase()}${name.slice(1)}Segment`)?.setAttribute("title", title);
+    });
+  }
+
   function librarySongsForDisplay() {
     const songs = state.songs
       .filter((song) => song.ready && songHasPlayableMedia(song));
@@ -1013,6 +1098,7 @@
     renderSearchResults();
     renderCharts();
     renderArtists();
+    renderStorage();
     renderLibrary();
     renderTasks();
     renderQueue();
@@ -1321,6 +1407,9 @@
 
   function normalizeBootstrap(payload, { syncPlayer = false } = {}) {
     if (!payload || !Array.isArray(payload.songs)) return;
+    state.storage = payload.storage && typeof payload.storage === "object"
+      ? payload.storage
+      : null;
     const incomingById = new Map(payload.songs.map((song) => [song.id, song]));
     state.songs = demoSongs.map((fallback) => normalizeSong({
       ...fallback,
@@ -2016,20 +2105,23 @@
       stage.dataset.syncMode = "waiting";
       return;
     }
-    const pairStart = Math.floor(foundIndex / 2) * 2;
     const current = lines[foundIndex] || { text: "", time: 0 };
-    const leftLine = lines[pairStart] || null;
-    const rightLine = lines[pairStart + 1] || null;
-    const activeOnLeft = foundIndex === pairStart;
+    const activeOnLeft = foundIndex % 2 === 0;
+    // Keep the two visual slots rolling independently: A + B, then C + B,
+    // then C + D. When the currently sung side finishes, only that side is
+    // replaced with the following lyric; the other side stays on screen.
+    const leftLine = activeOnLeft
+      ? lines[foundIndex] || null
+      : lines[foundIndex + 1] || null;
+    const rightLine = activeOnLeft
+      ? lines[foundIndex + 1] || null
+      : lines[foundIndex] || null;
     const sourceWordProgress = exactWordProgress(
       state.lyrics,
       current,
       lyricElapsed
     );
     const progress = sourceWordProgress ?? 100;
-    // The stage deliberately advances in stable pairs: AB, then CD.  It no
-    // longer replaces one side with a future line while the other side is
-    // active, which made the two-line display look frozen or out of order.
     setLyricSlot($("#lyricCurrent"), leftLine, {
       active: activeOnLeft,
       progress: activeOnLeft ? progress : 0

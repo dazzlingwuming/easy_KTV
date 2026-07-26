@@ -67,10 +67,94 @@ ROOM_SESSION_COOKIE = "shengyu_ktv_session"
 HOST_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 GUEST_SESSION_TTL_SECONDS = 12 * 60 * 60
 JOIN_TOKEN_TTL_SECONDS = 15 * 60
+STORAGE_SUMMARY_CACHE_SECONDS = 2.0
+_VIDEO_STORAGE_SUFFIXES = frozenset({
+    ".m4s", ".mp4", ".mkv", ".mov", ".ts", ".webm", ".avi",
+})
+_AUDIO_STORAGE_SUFFIXES = frozenset({
+    ".aac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav",
+})
 
 
 class RoomAuthenticationError(PermissionError):
     """Raised when a room API request has no valid bearer session."""
+
+
+def _storage_file_kind(path: Path) -> str:
+    """Classify a stored file for the local-library usage card."""
+    suffix = path.suffix.casefold()
+    name = path.name.casefold()
+    # Bilibili DASH stores both streams as .m4s.  The importer gives those
+    # files explicit names, so check audio before the generic video suffix.
+    if suffix in _AUDIO_STORAGE_SUFFIXES or (
+        suffix == ".m4s" and "audio" in name
+    ):
+        return "audio"
+    if suffix in _VIDEO_STORAGE_SUFFIXES:
+        return "video"
+    return "other"
+
+
+def _collect_storage_summary(media_root: Path) -> dict[str, int]:
+    """Return real disk and library usage without trusting UI placeholders.
+
+    The disk figures describe the volume which contains ``library``.  Media
+    figures are calculated from the actual files currently under that folder,
+    including files retained while an import is being processed.
+    """
+    root = media_root.resolve()
+    disk_path = root
+    while not disk_path.exists() and disk_path != disk_path.parent:
+        disk_path = disk_path.parent
+    try:
+        disk = shutil.disk_usage(disk_path)
+        total_bytes = int(disk.total)
+        free_bytes = int(disk.free)
+        used_bytes = int(disk.used)
+    except OSError:
+        total_bytes = 0
+        free_bytes = 0
+        used_bytes = 0
+
+    totals = {"video": 0, "audio": 0, "other": 0}
+    cached_song_ids: set[str] = set()
+    if root.is_dir():
+        try:
+            paths = root.rglob("*")
+            for path in paths:
+                try:
+                    if not path.is_file():
+                        continue
+                    size = max(0, int(path.stat().st_size))
+                    relative = path.relative_to(root)
+                except (OSError, ValueError):
+                    continue
+                kind = _storage_file_kind(path)
+                totals[kind] += size
+                if (
+                    kind in {"video", "audio"}
+                    and len(relative.parts) >= 2
+                    and not relative.parts[0].startswith(".")
+                ):
+                    cached_song_ids.add(relative.parts[0])
+        except OSError:
+            # A concurrent import/delete may briefly change a directory while
+            # it is being scanned.  The next short-lived cache refresh will
+            # retry, while the reliable disk-free value remains available.
+            pass
+
+    library_bytes = sum(totals.values())
+    return {
+        "totalBytes": total_bytes,
+        "freeBytes": free_bytes,
+        "usedBytes": used_bytes,
+        "videoBytes": totals["video"],
+        "audioBytes": totals["audio"],
+        "libraryOtherBytes": totals["other"],
+        "libraryBytes": library_bytes,
+        "cachedSongCount": len(cached_song_ids),
+        "updatedAt": int(time.time() * 1000),
+    }
 
 
 def _local_ipv4_addresses() -> frozenset[str]:
@@ -765,12 +849,36 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
             songs = [dict(item) for item in self.state.songs]
             tasks = [dict(item) for item in self.state.tasks]
         return {
-            "version": 3,
+            "version": 4,
             "songs": songs,
             "tasks": tasks,
+            "storage": self._storage_summary(),
             "session": self._public_session(session),
             **room_snapshot,
         }
+
+    def _storage_summary(self) -> dict[str, int]:
+        """Use a tiny shared cache so recurring room snapshots stay cheap."""
+        now = time.monotonic()
+        lock = getattr(self.server, "storage_summary_lock", None)
+        if lock is None:
+            return _collect_storage_summary(MEDIA_ROOT)
+        with lock:
+            cached = getattr(self.server, "storage_summary_cache", None)
+            if cached is not None:
+                cached_at, payload = cached
+                if now - cached_at < STORAGE_SUMMARY_CACHE_SECONDS:
+                    return dict(payload)
+            payload = _collect_storage_summary(MEDIA_ROOT)
+            self.server.storage_summary_cache = (now, payload)
+            return dict(payload)
+
+    def _invalidate_storage_summary(self) -> None:
+        lock = getattr(self.server, "storage_summary_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self.server.storage_summary_cache = None
 
     def _send_room_command(
         self,
@@ -867,6 +975,7 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
         if not media_directory.is_dir():
             raise OSError("歌曲媒体目录异常，未执行删除")
         shutil.rmtree(media_directory)
+        self._invalidate_storage_summary()
 
     def log_message(self, format: str, *args: Any) -> None:
         print(f"[web] {self.address_string()} - {format % args}")
@@ -2039,6 +2148,8 @@ def serve_web(
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
     server.local_ipv4_addresses = _local_ipv4_addresses()
+    server.storage_summary_lock = threading.RLock()
+    server.storage_summary_cache = None
     # Raw QR join credentials live only for their 15 minute lifetime in this
     # process.  SQLite stores a hash, so a copied database is not a usable
     # bearer-token source.
