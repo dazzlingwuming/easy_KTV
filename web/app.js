@@ -4,6 +4,306 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
+  const TV_FOCUS_SELECTOR = [
+    "button:not([disabled])",
+    "a[href]",
+    "input:not([disabled])",
+    "select:not([disabled])",
+    "textarea:not([disabled])",
+    '[tabindex]:not([tabindex="-1"])'
+  ].join(",");
+  const TV_DIRECTION_KEYS = {
+    ArrowUp: "up",
+    ArrowDown: "down",
+    ArrowLeft: "left",
+    ArrowRight: "right"
+  };
+  const TV_DIRECTION_KEY_CODES = {
+    19: "up",
+    20: "down",
+    21: "left",
+    22: "right"
+  };
+  const dialogReturnFocus = new WeakMap();
+  let tvRemoteNavigationEnabled = false;
+
+  function isRenderedFocusable(element) {
+    if (!(element instanceof HTMLElement)) return false;
+    if (element.matches(":disabled") || element.tabIndex < 0) return false;
+    if (element.closest("[hidden], [inert], [aria-hidden=\"true\"]")) return false;
+    const style = window.getComputedStyle(element);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    return element.getClientRects().length > 0;
+  }
+
+  function tvFocusables(root = document) {
+    const elements = [];
+    if (root instanceof HTMLElement && root.matches(TV_FOCUS_SELECTOR)) {
+      elements.push(root);
+    }
+    elements.push(...$$(TV_FOCUS_SELECTOR, root));
+    return [...new Set(elements)].filter(isRenderedFocusable);
+  }
+
+  function focusRect(element) {
+    const rect = element.getBoundingClientRect();
+    return {
+      left: rect.left,
+      right: rect.right,
+      top: rect.top,
+      bottom: rect.bottom,
+      width: rect.width,
+      height: rect.height,
+      centerX: rect.left + rect.width / 2,
+      centerY: rect.top + rect.height / 2
+    };
+  }
+
+  function directionalScore(origin, candidate, direction) {
+    const from = focusRect(origin);
+    const to = focusRect(candidate);
+    const epsilon = 3;
+    let primary;
+    let crossGap;
+    let centerGap;
+    if (direction === "right") {
+      if (to.centerX <= from.centerX + epsilon) return null;
+      primary = Math.max(0, to.left - from.right);
+      crossGap = Math.max(0, to.top - from.bottom, from.top - to.bottom);
+      centerGap = Math.abs(to.centerY - from.centerY);
+    } else if (direction === "left") {
+      if (to.centerX >= from.centerX - epsilon) return null;
+      primary = Math.max(0, from.left - to.right);
+      crossGap = Math.max(0, to.top - from.bottom, from.top - to.bottom);
+      centerGap = Math.abs(to.centerY - from.centerY);
+    } else if (direction === "down") {
+      if (to.centerY <= from.centerY + epsilon) return null;
+      primary = Math.max(0, to.top - from.bottom);
+      crossGap = Math.max(0, to.left - from.right, from.left - to.right);
+      centerGap = Math.abs(to.centerX - from.centerX);
+    } else {
+      if (to.centerY >= from.centerY - epsilon) return null;
+      primary = Math.max(0, from.top - to.bottom);
+      crossGap = Math.max(0, to.left - from.right, from.left - to.right);
+      centerGap = Math.abs(to.centerX - from.centerX);
+    }
+    // Strongly prefer an item which overlaps on the perpendicular axis. This
+    // prevents a left-column D-pad press from skipping the centre pane and
+    // landing on the far-right queue merely because both controls share Y.
+    return primary * 3 + crossGap * 6 + centerGap * 0.22;
+  }
+
+  function nearestDirectional(origin, candidates, direction) {
+    return candidates
+      .filter((candidate) => candidate !== origin)
+      .map((candidate) => ({
+        candidate,
+        score: directionalScore(origin, candidate, direction)
+      }))
+      .filter((item) => item.score !== null)
+      .sort((left, right) => left.score - right.score)[0]?.candidate || null;
+  }
+
+  function overlapsPerpendicularAxis(origin, candidate, direction) {
+    const from = focusRect(origin);
+    const to = focusRect(candidate);
+    const tolerance = 18;
+    if (direction === "left" || direction === "right") {
+      return to.bottom >= from.top - tolerance
+        && to.top <= from.bottom + tolerance;
+    }
+    return to.right >= from.left - tolerance
+      && to.left <= from.right + tolerance;
+  }
+
+  function nearestEntry(origin, candidates) {
+    const from = focusRect(origin);
+    return candidates
+      .map((candidate) => {
+        const to = focusRect(candidate);
+        return {
+          candidate,
+          score: Math.abs(to.centerY - from.centerY) * 2
+            + Math.max(0, to.left - from.right) * 0.3
+        };
+      })
+      .sort((left, right) => left.score - right.score)[0]?.candidate || null;
+  }
+
+  function scrollFocusedElementIntoView(element) {
+    if (!(element instanceof HTMLElement)) return;
+    // Walk only the element's actual scroll containers. Android 10 WebView's
+    // scrollIntoView also shifts the document viewport for a nested sidebar,
+    // which drags the unrelated centre and queue columns off-screen.
+    // A safety inset keeps the TV focus ring fully visible, and synchronous
+    // offsets keep held D-pad input responsive.
+    let parent = element.parentElement;
+    while (parent && parent !== document.body) {
+      const vertical = parent.scrollHeight > parent.clientHeight + 1;
+      const horizontal = parent.scrollWidth > parent.clientWidth + 1;
+      if (vertical || horizontal) {
+        const target = element.getBoundingClientRect();
+        const viewport = parent.getBoundingClientRect();
+        const margin = Math.min(36, Math.max(12, viewport.height * 0.08));
+        let top = 0;
+        let left = 0;
+        if (vertical && target.top < viewport.top + margin) {
+          top = target.top - viewport.top - margin;
+        } else if (vertical && target.bottom > viewport.bottom - margin) {
+          top = target.bottom - viewport.bottom + margin;
+        }
+        if (horizontal && target.left < viewport.left + margin) {
+          left = target.left - viewport.left - margin;
+        } else if (horizontal && target.right > viewport.right - margin) {
+          left = target.right - viewport.right + margin;
+        }
+        // Android 10 WebView only applies part of the object-form scrollBy
+        // request in some nested flex scrollers. Direct numeric offsets are
+        // synchronous and supported by every WebView version we target.
+        if (top) parent.scrollTop += top;
+        if (left) parent.scrollLeft += left;
+      }
+      parent = parent.parentElement;
+    }
+  }
+
+  function focusWithRemote(element) {
+    if (!isRenderedFocusable(element)) return false;
+    $$(".is-remote-focused").forEach((item) => {
+      item.classList.remove("is-remote-focused");
+    });
+    element.classList.add("is-remote-focused");
+    element.focus({ preventScroll: true });
+    scrollFocusedElementIntoView(element);
+    window.requestAnimationFrame(() => scrollFocusedElementIntoView(element));
+    return true;
+  }
+
+  function focusRegion(element) {
+    const dialog = element.closest?.("dialog[open]");
+    if (dialog) return { name: "overlay", root: dialog };
+    const player = element.closest?.("#karaokePlayer:not([hidden])");
+    if (player) return { name: "overlay", root: player };
+    if (element.closest?.("#sideNav")) return { name: "nav", root: $("#sideNav") };
+    if (element.closest?.("#queuePanel")) return { name: "queue", root: $("#queuePanel") };
+    return { name: "main", root: $(".main-column") };
+  }
+
+  function activeNavButton() {
+    return $(".nav-item.is-active")
+      || $(`.nav-item[data-view-target="${state?.activeView || "home"}"]`)
+      || $(".nav-item");
+  }
+
+  function mainEntryCandidates() {
+    const activeView = $(".view.is-active");
+    const content = activeView ? tvFocusables(activeView) : [];
+    return content.length ? content : tvFocusables($(".main-column"));
+  }
+
+  function remoteNavigationTarget(origin, direction) {
+    const region = focusRegion(origin);
+    if (region.name === "nav") {
+      const items = tvFocusables(region.root);
+      const index = items.indexOf(origin);
+      if (direction === "down") return items[index + 1] || origin;
+      if (direction === "up") return items[index - 1] || origin;
+      if (direction === "right") return nearestEntry(origin, mainEntryCandidates());
+      return origin;
+    }
+
+    let sameRegion = tvFocusables(region.root);
+    if (direction === "left" || direction === "right") {
+      // Horizontal presses should stay on the same visual row. Without this
+      // guard, WebView-like geometry can interpret a card several rows below
+      // as "left", producing a surprising diagonal jump and page scroll.
+      sameRegion = sameRegion.filter((candidate) => (
+        candidate === origin
+        || overlapsPerpendicularAxis(origin, candidate, direction)
+      ));
+    }
+    const localTarget = nearestDirectional(origin, sameRegion, direction);
+    if (localTarget) return localTarget;
+
+    if (region.name === "main" && direction === "left") {
+      return activeNavButton();
+    }
+    if (region.name === "main" && direction === "right") {
+      return nearestEntry(origin, tvFocusables($("#queuePanel")));
+    }
+    if (region.name === "queue" && direction === "left") {
+      return nearestEntry(origin, mainEntryCandidates());
+    }
+    return null;
+  }
+
+  function keepsNativeArrowBehavior(element, direction) {
+    if (!(element instanceof HTMLElement)) return false;
+    if (element instanceof HTMLTextAreaElement || element.isContentEditable) return true;
+    if (element instanceof HTMLSelectElement) return true;
+    if (!(element instanceof HTMLInputElement)) return false;
+    const type = (element.type || "text").toLowerCase();
+    if (type === "range") return direction === "left" || direction === "right";
+    return ["text", "search", "url", "email", "number", "password", "tel"]
+      .includes(type) && (direction === "left" || direction === "right");
+  }
+
+  function handleTvRemoteKey(event) {
+    if (!tvRemoteNavigationEnabled || event.ctrlKey || event.metaKey || event.altKey) return;
+    const direction = TV_DIRECTION_KEYS[event.key]
+      || TV_DIRECTION_KEY_CODES[event.keyCode];
+    if (!direction) return;
+    document.body.classList.add("is-using-remote");
+    const active = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+    if (!active || !isRenderedFocusable(active)) {
+      event.preventDefault();
+      focusWithRemote(activeNavButton());
+      return;
+    }
+    if (keepsNativeArrowBehavior(active, direction)) return;
+    const target = remoteNavigationTarget(active, direction);
+    if (!target || target === active) {
+      event.preventDefault();
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    focusWithRemote(target);
+  }
+
+  function configureTvRemoteNavigation() {
+    tvRemoteNavigationEnabled = Boolean(window.EasyKtvAndroid)
+      && window.innerWidth >= 900
+      && window.innerHeight >= 500;
+    if (!tvRemoteNavigationEnabled) return;
+    document.body.classList.add("is-tv-runtime", "is-using-remote");
+    const skipLink = $(".skip-link");
+    if (skipLink) skipLink.tabIndex = -1;
+    const brand = $(".brand");
+    if (brand) brand.tabIndex = -1;
+    document.addEventListener("keydown", handleTvRemoteKey, true);
+    document.addEventListener("focusin", (event) => {
+      if (!(event.target instanceof HTMLElement)) return;
+      $$(".is-remote-focused").forEach((item) => {
+        if (item !== event.target) item.classList.remove("is-remote-focused");
+      });
+      event.target.classList.add("is-remote-focused");
+      scrollFocusedElementIntoView(event.target);
+    });
+    window.setTimeout(() => {
+      const active = document.activeElement;
+      if (
+        !(active instanceof HTMLElement)
+        || active === document.body
+        || active.classList.contains("skip-link")
+      ) {
+        focusWithRemote(activeNavButton());
+      }
+    }, 450);
+  }
+
   const demoSongs = [
     {
       id: "song-qhc",
@@ -297,7 +597,10 @@
     maxVideoHeight: readMaxVideoHeight(),
     tasks: demoTasks,
     storage: null,
+    storageVolumes: null,
+    storageBusy: false,
     activeView: "home",
+    viewHistory: [],
     activeCategory: "all",
     activeArtistInitial: "all",
     readyFilter: "all",
@@ -509,11 +812,13 @@
     }, PLAYER_CONTROLS_IDLE_MS);
   }
   const encode = (value) => String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#039;");
+    // Android 10's stock WebView 83 predates String.prototype.replaceAll.
+    // Global regular expressions keep the same escaping behavior on old TVs.
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
 
   function colorStyle(song) {
     return `--cover-a:${song.colors?.[0] || "#233b58"};--cover-b:${song.colors?.[1] || "#647bd0"}`;
@@ -835,6 +1140,17 @@
     const details = $("#storageDetails");
     const summary = state.storage;
     const totalBytes = Math.max(0, Number(summary?.totalBytes) || 0);
+    const mode = String(summary?.mode || "");
+    const displayName = String(summary?.displayName || "当前存储");
+    if (mode === "offline" || summary?.mounted === false) {
+      setStorageSegments({});
+      if (freePercent) freePercent.textContent = "离线";
+      if (available) available.textContent = "已选择的曲库硬盘未连接";
+      if (details) {
+        details.textContent = `${displayName} 已离线；应用不会偷偷改用内置存储。重新插入原硬盘后重启即可恢复。`;
+      }
+      return;
+    }
     if (!totalBytes) {
       setStorageSegments({});
       if (freePercent) freePercent.textContent = "—";
@@ -871,7 +1187,10 @@
     if (available) available.textContent = `${formatStorageBytes(freeBytes)} 可用`;
     if (details) {
       const songCount = Math.max(0, Number(summary.cachedSongCount) || 0);
-      details.textContent = `已缓存 ${songCount} 首 · 视频 ${formatStorageBytes(videoBytes)} · 音轨 ${formatStorageBytes(audioBytes)} · 其他已用 ${formatStorageBytes(otherBytes)}`;
+      const location = mode === "internal-temporary"
+        ? `${displayName}（临时模式）`
+        : displayName;
+      details.textContent = `${location} · 已缓存 ${songCount} 首 · 视频 ${formatStorageBytes(videoBytes)} · 音轨 ${formatStorageBytes(audioBytes)} · 其他已用 ${formatStorageBytes(otherBytes)}`;
     }
     const titles = {
       video: `曲库视频：${formatStorageBytes(videoBytes)}`,
@@ -882,6 +1201,142 @@
     Object.entries(titles).forEach(([name, title]) => {
       $(`#storage${name[0].toUpperCase()}${name.slice(1)}Segment`)?.setAttribute("title", title);
     });
+  }
+
+  function renderStorageVolumes() {
+    const container = $("#storageVolumeList");
+    const summary = $("#storageDeviceSummary");
+    const retention = $("#storageRetentionNote p");
+    if (!container || !summary) return;
+    const payload = state.storageVolumes;
+    if (!payload) {
+      container.innerHTML = '<div class="storage-volume-empty">正在读取可用存储设备…</div>';
+      return;
+    }
+    const active = payload.active && typeof payload.active === "object"
+      ? payload.active
+      : {};
+    const selectedId = String(payload.selectedVolumeId || active.volumeId || "");
+    const activeMode = String(active.mode || state.storage?.mode || "");
+    const activeName = String(active.displayName || state.storage?.displayName || "当前曲库");
+    const offline = activeMode === "offline" || active.mounted === false;
+    const temporary = activeMode === "internal-temporary";
+    summary.classList.toggle("is-offline", offline);
+    summary.classList.toggle("is-warning", temporary && !offline);
+    const summaryDetail = offline
+      ? "原硬盘未连接。曲库保持离线，不会切换到内置存储，也不会接受新下载。"
+      : temporary
+        ? "当前没有使用外置硬盘；新导入受 2 GB 曲库上限和 1 GB 安全余量保护。"
+        : "歌曲媒体、歌词、封面和清单保存在这块硬盘；小型索引留在设备内部。";
+    summary.innerHTML = `<div><span>当前曲库</span><strong>${encode(activeName)}${offline ? " · 离线" : ""}</strong><small>${encode(summaryDetail)}</small></div>`;
+
+    if (retention) {
+      retention.textContent = active.supportsKeepOnUninstall === false
+        ? "当前系统可能不支持卸载保留数据提示。卸载前请不要格式化硬盘，并先确认系统是否提供“保留应用数据”选项。"
+        : "Android 10 及以上卸载本应用时，系统会询问是否保留应用数据。选择保留后，重新安装可从硬盘清单恢复歌曲；不同品牌系统的实际提示以设备为准。";
+    }
+
+    if (!payload.supportsSelection) {
+      container.innerHTML = '<div class="storage-volume-empty">电脑开发模式使用当前 library 目录；多硬盘选择只在 Android 一体版中提供。</div>';
+      return;
+    }
+    const volumes = Array.isArray(payload.volumes) ? payload.volumes : [];
+    if (!volumes.length) {
+      container.innerHTML = '<div class="storage-volume-empty">没有发现可写存储设备。请连接硬盘后点击“刷新设备”。</div>';
+      return;
+    }
+    const currentSongCount = Math.max(
+      0,
+      Number(active.cachedSongCount ?? state.storage?.cachedSongCount) || 0
+    );
+    container.innerHTML = volumes.map((volume) => {
+      const id = String(volume.id || "");
+      const current = id === selectedId;
+      const writable = Boolean(volume.mounted && volume.writable);
+      const songCount = Math.max(0, Number(volume.cachedSongCount) || 0);
+      const type = volume.removable ? "外置硬盘" : "内置临时存储";
+      const space = volume.totalBytes > 0
+        ? `${formatStorageBytes(volume.freeBytes)} 可用 / ${formatStorageBytes(volume.totalBytes)}`
+        : "暂时无法读取容量";
+      let actions = '<span class="storage-current-chip">当前使用</span>';
+      if (!current) {
+        const switchLabel = songCount > 0 ? "切换到此曲库" : "使用空曲库";
+        const migrate = currentSongCount > 0 && songCount === 0 && volume.removable
+          ? `<button class="primary-button small" type="button" data-storage-volume="${encode(id)}" data-storage-action="migrate" data-storage-writable="${writable}">复制并切换</button>`
+          : "";
+        actions = `${migrate}<button class="outline-button small" type="button" data-storage-volume="${encode(id)}" data-storage-action="switch" data-storage-writable="${writable}">${switchLabel}</button>`;
+      }
+      return `<article class="storage-volume-card${current ? " is-current" : ""}">
+        <span class="storage-volume-icon" aria-hidden="true">${volume.removable ? "▤" : "▣"}</span>
+        <div class="storage-volume-copy"><strong>${encode(volume.displayName || type)}</strong><small>${type} · ${songCount} 首完整歌曲 · ${space}${writable ? "" : " · 当前不可写"}</small></div>
+        <div class="storage-volume-actions">${actions}</div>
+      </article>`;
+    }).join("");
+    $$('[data-storage-action]', container).forEach((button) => {
+      button.disabled = state.storageBusy || button.dataset.storageWritable !== "true";
+    });
+  }
+
+  async function loadStorageVolumes({ quiet = false } = {}) {
+    if (state.sessionRole && state.sessionRole !== "host") return;
+    try {
+      state.storageVolumes = await requestApi("/api/storage/volumes");
+      renderStorageVolumes();
+    } catch (error) {
+      if (!quiet) {
+        showToast("无法读取存储设备", error.message, "warning");
+      }
+      const container = $("#storageVolumeList");
+      if (container) {
+        container.innerHTML = `<div class="storage-volume-empty">${encode(error.message || "读取失败")}</div>`;
+      }
+    }
+  }
+
+  async function changeStorageVolume(volumeId, action) {
+    if (state.storageBusy) return;
+    const volumes = state.storageVolumes?.volumes || [];
+    const target = volumes.find((item) => String(item.id) === String(volumeId));
+    if (!target) return;
+    const migration = action === "migrate";
+    const confirmed = window.confirm(
+      migration
+        ? `把当前完整歌曲复制到“${target.displayName}”并切换吗？\n\n复制后会逐文件校验，原硬盘数据不会删除。`
+        : `切换到“${target.displayName}”吗？\n\n这只切换曲库，不会复制或删除任何歌曲。`
+    );
+    if (!confirmed) return;
+    state.storageBusy = true;
+    renderStorageVolumes();
+    showToast(
+      migration ? "正在迁移曲库" : "正在切换曲库",
+      migration ? "请保持两块硬盘连接，完成前不要退出应用。" : "正在保存硬盘 UUID。"
+    );
+    try {
+      const result = await requestApi("/api/storage/select", {
+        method: "POST",
+        body: JSON.stringify({ volumeId, action })
+      });
+      if (!result.restartRequired) {
+        showToast("存储位置未变化", "当前已经在使用这块存储设备。");
+        return;
+      }
+      const copied = Number(result.migration?.songsCopied) || 0;
+      showToast(
+        migration ? `已校验复制 ${copied} 首歌曲` : "曲库位置已保存",
+        "应用即将重启并载入所选硬盘。"
+      );
+      const bridge = window.EasyKtvAndroid;
+      if (bridge && typeof bridge.restartForStorageChange === "function") {
+        window.setTimeout(() => bridge.restartForStorageChange(), 500);
+      } else {
+        showToast("请重启应用", "关闭后重新打开，即可载入所选曲库。", "warning");
+      }
+    } catch (error) {
+      showToast("存储操作未完成", error.message, "warning");
+    } finally {
+      state.storageBusy = false;
+      renderStorageVolumes();
+    }
   }
 
   function librarySongsForDisplay() {
@@ -986,6 +1441,11 @@
   }
 
   function renderTasks() {
+    const mediaProcessing = state.tasks.some(
+      (task) => task.status === "running"
+        && ["decoding", "separating", "encoding", "validating"].includes(task.phase)
+    );
+    document.documentElement.classList.toggle("is-media-processing", mediaProcessing);
     const list = $("#taskList");
     if (!list) return;
     if (!state.tasks.length) {
@@ -1099,6 +1559,7 @@
     renderCharts();
     renderArtists();
     renderStorage();
+    renderStorageVolumes();
     renderLibrary();
     renderTasks();
     renderQueue();
@@ -1248,7 +1709,7 @@
     const image = $("#bilibiliLoginQrImage");
     if (!image) return;
     image.hidden = false;
-    image.src = `/api/bilibili/login/qr.png?t=${Date.now()}`;
+    image.src = `/api/bilibili/login/qr.svg?t=${Date.now()}`;
   }
 
   function scheduleBilibiliLoginPoll(delay = BILIBILI_LOGIN_POLL_MS) {
@@ -1484,6 +1945,9 @@
       }) || {};
       state.apiAvailable = true;
       renderAll();
+      if (initial && state.sessionRole === "host") {
+        loadStorageVolumes({ quiet: true }).catch(() => {});
+      }
       connectRoomEvents();
       if (playerChanged && !isGuestRoom()) {
         loadPlayerMedia(currentSong());
@@ -1629,10 +2093,21 @@
     syncMobileDrawers();
   }
 
-  function navigate(viewName, { focusSearch = false } = {}) {
+  function navigate(viewName, { focusSearch = false, fromBack = false } = {}) {
     if (isGuestRoom() && viewName !== "search") viewName = "search";
     const target = $(`[data-view="${viewName}"]`);
     if (!target) return;
+    const previousView = state.activeView;
+    if (!isGuestRoom() && previousView !== viewName && !fromBack) {
+      if (viewName === "home") {
+        state.viewHistory = [];
+      } else if (previousView) {
+        if (state.viewHistory[state.viewHistory.length - 1] !== previousView) {
+          state.viewHistory.push(previousView);
+        }
+        if (state.viewHistory.length > 20) state.viewHistory.shift();
+      }
+    }
     state.activeView = viewName;
     $$(".view").forEach((view) => view.classList.toggle("is-active", view === target));
     $$("[data-view-target]").forEach((button) => {
@@ -1654,11 +2129,20 @@
 
   function openDialog(dialog) {
     if (!dialog) return;
+    if (tvRemoteNavigationEnabled && document.activeElement instanceof HTMLElement) {
+      dialogReturnFocus.set(dialog, document.activeElement);
+    }
     if (typeof dialog.showModal === "function") {
       dialog.showModal();
     } else {
       dialog.setAttribute("open", "");
       $("#dialogBackdrop").hidden = false;
+    }
+    if (tvRemoteNavigationEnabled) {
+      window.setTimeout(() => {
+        const preferred = $("[autofocus]", dialog) || tvFocusables(dialog)[0];
+        if (preferred) focusWithRemote(preferred);
+      }, 0);
     }
   }
 
@@ -1670,44 +2154,117 @@
     if (typeof dialog.close === "function") dialog.close();
     else dialog.removeAttribute("open");
     $("#dialogBackdrop").hidden = true;
+    if (tvRemoteNavigationEnabled) {
+      const returnTarget = dialogReturnFocus.get(dialog);
+      dialogReturnFocus.delete(dialog);
+      if (isRenderedFocusable(returnTarget)) {
+        window.setTimeout(() => focusWithRemote(returnTarget), 0);
+      }
+    }
     if (cancelBilibiliLogin) {
       stopBilibiliLoginPolling({ cancel: true }).catch(() => {});
     }
   }
 
-  function currentJoinUrl() {
-    return state.joinUrl || `${window.location.origin}/room/${state.roomId || DEFAULT_ROOM_ID}`;
+  function navigateBackInsideApp() {
+    if (isGuestRoom()) return false;
+    while (state.viewHistory.length) {
+      const previousView = state.viewHistory.pop();
+      if (previousView && previousView !== state.activeView && $(`[data-view="${previousView}"]`)) {
+        navigate(previousView, { fromBack: true });
+        return true;
+      }
+    }
+    if (state.activeView !== "home") {
+      navigate("home", { fromBack: true });
+      return true;
+    }
+    return false;
   }
 
-  function renderJoinDialog() {
-    const value = currentJoinUrl();
-    const label = $(".join-url strong");
-    if (label) label.textContent = value.replace(/^https?:\/\//, "");
-    const image = $(".join-qr-image");
-    if (image) image.src = "/api/join-qr.png";
-    const hint = $(".join-hint");
-    let isLoopback = false;
+  function handleAndroidBack() {
+    const openDialogs = $$('dialog[open]');
+    if (openDialogs.length) {
+      closeDialog(openDialogs[openDialogs.length - 1]);
+      return true;
+    }
+    const appShell = $("#appShell");
+    const queuePanel = $("#queuePanel");
+    if (appShell?.classList.contains("is-menu-open") || queuePanel?.classList.contains("is-open")) {
+      closeMobileDrawers();
+      return true;
+    }
+    const player = $("#karaokePlayer");
+    if (player && !player.hidden) {
+      closePlayer();
+      return true;
+    }
+    return navigateBackInsideApp();
+  }
+
+  window.EasyKtvAndroidBack = Object.freeze({ handle: handleAndroidBack });
+
+  function currentJoinUrl() {
+    return String(state.joinUrl || "").trim();
+  }
+
+  function isLoopbackUrl(value) {
+    if (!value) return true;
     try {
-      isLoopback = /^(localhost|127(?:\.\d{1,3}){3}|::1)$/i.test(
-        new URL(value).hostname
-      );
-    } catch {}
+      return /^(localhost|127(?:\.\d{1,3}){3}|::1)$/i.test(new URL(value).hostname);
+    } catch {
+      return true;
+    }
+  }
+
+  function displayJoinUrl(value) {
+    try {
+      const url = new URL(value);
+      return `${url.host}${url.pathname}`;
+    } catch {
+      return "未检测到局域网地址";
+    }
+  }
+
+  function renderJoinDialog({ refreshQr = false, loading = false } = {}) {
+    const value = currentJoinUrl();
+    const available = Boolean(value) && !isLoopbackUrl(value);
+    const label = $(".join-url strong");
+    if (label) {
+      label.textContent = loading ? "正在检测机顶盒局域网地址…" : displayJoinUrl(value);
+    }
+    const image = $(".join-qr-image");
+    const shell = $(".join-qr-shell");
+    shell?.classList.toggle("is-unavailable", !available);
+    if (image) {
+      image.hidden = !available;
+      if (available && refreshQr) image.src = `/api/join-qr.svg?t=${Date.now()}`;
+      if (!available) image.removeAttribute("src");
+    }
+    const copyButton = $("#copyJoinUrl");
+    if (copyButton) copyButton.disabled = !available;
+    const hint = $(".join-hint");
     if (hint) {
-      hint.innerHTML = isLoopback
-        ? "<i></i>当前仅本机可用；手机点歌请以 ktv-lab serve --lan --open 重启，并让手机和电脑连接同一 Wi-Fi"
-        : "<i></i>手机和电脑连接同一 Wi-Fi 后扫码加入；请勿手输地址，以免缺少一次性加入凭据";
+      hint.innerHTML = available
+        ? "<i></i>手机和机顶盒连接同一 Wi-Fi 后扫码点歌；二维码包含短期加入凭据"
+        : `<i></i>${loading ? "正在读取当前网络…" : "未连接可用的 Wi-Fi 或有线局域网，暂时无法扫码点歌"}`;
     }
   }
 
   async function updateJoinDialog() {
-    renderJoinDialog();
-    if (!state.apiAvailable) return;
+    state.joinUrl = "";
+    renderJoinDialog({ loading: true });
+    if (!state.apiAvailable) {
+      renderJoinDialog();
+      return;
+    }
     try {
       const payload = await requestApi("/api/room");
-      if (payload.joinUrl) state.joinUrl = payload.joinUrl;
-      renderJoinDialog();
+      state.joinUrl = String(payload.joinUrl || "").trim();
+      renderJoinDialog({ refreshQr: true });
     } catch {
-      // 继续使用当前页面地址，保留本机离线预览能力。
+      state.joinUrl = "";
+      renderJoinDialog();
     }
   }
 
@@ -3287,11 +3844,16 @@
     });
 
     $("#copyJoinUrl")?.addEventListener("click", async () => {
+      const joinUrl = currentJoinUrl();
+      if (!joinUrl || isLoopbackUrl(joinUrl)) {
+        showToast("暂无局域网地址", "请先让机顶盒连接 Wi-Fi 或网线", "warning");
+        return;
+      }
       try {
-        await navigator.clipboard.writeText(currentJoinUrl());
+        await navigator.clipboard.writeText(joinUrl);
         showToast("地址已复制", "在同一 Wi‑Fi 的手机浏览器打开即可");
       } catch {
-        showToast("局域网地址", currentJoinUrl());
+        showToast("局域网地址", joinUrl);
       }
     });
   }
@@ -3444,8 +4006,22 @@
         });
         if (button.dataset.settingTarget === "source") {
           refreshBilibiliLoginStatus({ quiet: true }).catch(() => {});
+        } else if (button.dataset.settingTarget === "storage") {
+          loadStorageVolumes({ quiet: true }).catch(() => {});
         }
       });
+    });
+
+    $("#refreshStorageButton")?.addEventListener("click", () => {
+      loadStorageVolumes().catch(() => {});
+    });
+    $("#storageVolumeList")?.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-storage-action]");
+      if (!button) return;
+      changeStorageVolume(
+        button.dataset.storageVolume,
+        button.dataset.storageAction
+      );
     });
 
     const maxVideoHeight = $("#maxVideoHeightSelect");
@@ -3571,6 +4147,7 @@
   }
 
   function init() {
+    configureTvRemoteNavigation();
     bindNavigation();
     bindSongInteractions();
     bindSearch();

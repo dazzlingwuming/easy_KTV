@@ -11,15 +11,18 @@
 后才实时跑模型。播放器只在已经缓存且严格等长的两条音轨之间切换：
 
 ```text
-Bilibili DASH 音频 ─→ FFmpeg 统一为 44.1 kHz 双声道 WAV
-                                  ├─→ 00_original.wav
-                                  └─→ Spleeter 分块预处理
-                                      ├─→ 01_accompaniment.wav
-                                      └─→ 02_vocals.wav
+Bilibili DASH 音频 ─→ 临时 44.1 kHz 双声道 WAV ─→ Spleeter 分块预处理
+                                                     ├─→ 00_original.m4a
+                                                     ├─→ 01_accompaniment.m4a
+                                                     └─→ 临时 vocals（校验后删除）
 ```
 
 项目现状、实测数据、目录含义、已知问题和下一阶段任务都记录在
 [PROJECT_HANDOFF.md](PROJECT_HANDOFF.md)。下一位开发者应先阅读该文档。
+
+机顶盒的一体 Android TV 工程位于 [`android-tv/`](android-tv/README.md)。它把曲库、
+B 站扫码/下载、歌词、分离和播放全部放在同一个 APK 内；Android 使用系统 MediaCodec
+和 ARM sherpa-onnx C API，不依赖电脑或云服务器。
 
 ## 已实现
 
@@ -31,10 +34,13 @@ Bilibili DASH 音频 ─→ FFmpeg 统一为 44.1 kHz 双声道 WAV
 - 普通、杜比、FLAC DASH 音频表示发现与最高档自动选择
 - H.264 优先的 DASH 视频选择、视频/音频缓存和备用地址重试
 - 任意 FFmpeg 可读媒体统一解码
+- Android TV 一体 APK 使用 MediaExtractor/MediaCodec 解码和 AAC/M4A 编码
+- `arm64-v8a`、`armeabi-v7a` sherpa-onnx C API 分离，模型在 APK 进程内复用
 - Spleeter FP16 CPU 分块分离
 - 流式交叉淡化，不把整首歌曲载入 Python 内存
-- 原唱、伴奏、人声三条 WAV 的采样点级长度校验
-- 每首歌生成机器可读的 `manifest.json`
+- 原唱、伴奏、人声三条临时 WAV 的采样点级长度校验，最终只保存原唱/伴奏两条 96 kbps AAC/M4A
+- 每首歌生成可离线重建索引的 `manifest.json`，并保存本地封面和已选歌词 sidecar
+- Android 外置 SSD 按卷 UUID 显式选择；断盘不回退，多盘曲库互相独立
 - SQLite 曲库、导入任务和歌词选择持久化
 - 导入任务的 phase / attempt / checkpoint 持久化、host 取消/重试、服务重启重新排队
 - HTTP Range `.part` 续传、staging 校验发布，以及来源/build/asset 哈希追溯
@@ -45,10 +51,13 @@ Bilibili DASH 音频 ─→ FFmpeg 统一为 44.1 kHz 双声道 WAV
 - 逐行歌词，以及词源真实提供时的逐字时间戳解析
 - 本地视频 + 原唱/伴奏双轨播放器、媒体 Range 请求和漂移校正
 
-当前仍是 Windows/Python 功能原型；固定 `03` 房间的持久化队列、导入的 Range 续传、取消/重试、
-重启恢复主干、曲库分页和真实存储显示已实现。多房间管理和多客户端运营不在产品范围；仍待完成的是 build 启用/
-安全删除、磁盘清理治理、麦克风链路、升降调 DSP 和 Android Media3 播放器。机顶盒 APK 的可行性与推荐迁移路线见
+当前同时包含 Windows/Python 桌面版和 Android TV 一体 APK；两端复用固定 `03` 房间、
+可恢复导入、曲库分页、真实存储和 Web 播放界面。多房间管理和多客户端运营不在产品范围；
+仍待增强的是 build 启用/安全删除、磁盘清理治理、麦克风链路、升降调 DSP，以及后续可选的
+Android Media3 原生播放内核。机顶盒实现与设备验收路线见
 [docs/ANDROID_TV_APK_FEASIBILITY.md](docs/ANDROID_TV_APK_FEASIBILITY.md)。
+外置 SSD 的选择、迁移、便携歌曲目录和卸载保留边界见
+[docs/EXTERNAL_SSD_LIBRARY_0_8_4_IMPLEMENTATION.md](docs/EXTERNAL_SSD_LIBRARY_0_8_4_IMPLEMENTATION.md)。
 
 ## 声屿 KTV 界面原型
 
@@ -210,24 +219,38 @@ provider=cpu
 
 ## 输出契约
 
-每个处理目录至少包含：
+曲库导入完成后的每个歌曲目录至少包含：
 
 ```text
-00_original.wav       原唱模式播放
-01_accompaniment.wav  伴奏模式播放
-02_vocals.wav         调试、评分或以后功能预留
-manifest.json         来源、时长、参数、性能和文件映射
+source_video_<id>_<codec>.m4s  MV（有 MV 时，保持下载格式）
+00_original.m4a       原唱模式播放（96 kbps AAC）
+01_accompaniment.m4a  伴奏模式播放（96 kbps AAC）
+cover.*               本地封面或离线 SVG 占位图
+lyrics.json           已选择歌词（选择后生成）
+manifest.json         来源、时长、相对路径、文件长度和 SHA-256
 ```
 
-三条 WAV 固定为 44.1 kHz、双声道、16-bit PCM，并保证采样点数相同。切换时不要
-重新开始播放；应让目标音轨 seek 到当前媒体时间，再做很短的增益交叉淡化。
+分离阶段的三条 WAV 固定为 44.1 kHz、双声道、16-bit PCM，并保证采样点数相同；三条
+临时轨校验完成、两条播放 M4A 均可解码后，才移除 WAV、vocals 和下载源音频。切换时不要重新开始播放；应让目标音轨 seek 到当前
+媒体时间，再做很短的增益交叉淡化。
+
+已有 WAV 曲库可先预览、再明确迁移：
+
+```powershell
+.\.venv\Scripts\python.exe -m ktv_lab compact-library-audio
+.\.venv\Scripts\python.exe -m ktv_lab compact-library-audio --apply
+```
+
+迁移只编码原唱/伴奏两条最终 WAV；两条 M4A 和清单提交成功后移除 vocals 与重复源音频，
+MV 保持原样。完整安全顺序见
+[docs/SPACE_SAVING_AUDIO_0_7_4_IMPLEMENTATION.md](docs/SPACE_SAVING_AUDIO_0_7_4_IMPLEMENTATION.md)。
 
 ## 重要边界
 
 - 这是轻量神经网络方案，不是“零模型”的中央抵消。
 - 分离结果很适合低配 KTV，但不等同于唱片公司提供的原始伴奏母带。
-- 当前 Python/Windows CLI 是验证流水线；机顶盒正式版应直接调用 sherpa-onnx
-  C/C++ API，并在多个分块之间复用同一个模型会话。
+- Windows 版继续使用验证过的 CLI；机顶盒 APK 已通过 Python `ctypes` 直接调用
+  sherpa-onnx C API，并在多个分块和歌曲之间复用同一个模型会话。
 - 只处理你有权访问和使用的内容，并遵守平台条款及版权要求。
 
 第三方来源和许可说明见 [NOTICE.md](NOTICE.md)。

@@ -490,6 +490,41 @@ class LibraryStore:
             ).fetchone()
         return self._song_from_row(row) if row else None
 
+    def update_song_media(
+        self,
+        song_id: str,
+        media: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Replace only a song's media map without losing hidden metadata."""
+        now = time.time()
+        with self._lock, self._connection() as connection:
+            existing = connection.execute(
+                "SELECT id FROM songs WHERE id = ?",
+                (song_id,),
+            ).fetchone()
+            if existing is None:
+                raise KeyError(f"歌曲不存在：{song_id}")
+            connection.execute(
+                """
+                UPDATE songs
+                SET media_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(
+                        media,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                    now,
+                    song_id,
+                ),
+            )
+        stored = self.get_song(song_id)
+        if stored is None:
+            raise RuntimeError("歌曲媒体更新后无法读取")
+        return stored
+
     def list_songs(self) -> list[dict[str, Any]]:
         with self._lock, self._connection() as connection:
             rows = connection.execute(

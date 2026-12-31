@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import qrcode
+from qrcode.image.svg import SvgPathFillImage
 
 from .bilibili import BilibiliError, REQUEST_HEADERS, build_url_opener
 
@@ -92,7 +93,11 @@ def start_qr_login(
     )
     qr.add_data(login_url)
     qr.make(fit=True)
-    image = qr.make_image(fill_color="black", back_color="white")
+    image = qr.make_image(
+        image_factory=SvgPathFillImage,
+        fill_color="black",
+        back_color="white",
+    )
     image.save(qr_file)
 
     pending_file.write_text(

@@ -5,6 +5,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import os
 import re
 import shutil
 import socket
@@ -18,11 +19,18 @@ from http.cookies import SimpleCookie
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import qrcode
 from qrcode.constants import ERROR_CORRECT_Q
+from qrcode.image.svg import SvgPathFillImage
 
+from .android_storage import (
+    AndroidStorageUnavailable,
+    desktop_storage_state,
+    select_storage_volume,
+    storage_volumes,
+)
 from .auth import (
     clear_pending_qr_login,
     has_pending_qr_login,
@@ -50,18 +58,37 @@ from .lyrics import (
     search_lyrics,
     zego_word_payload_to_krc,
 )
-
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-WEB_ROOT = PROJECT_ROOT / "web"
-MEDIA_ROOT = PROJECT_ROOT / "library"
-CATALOG_PATH = MEDIA_ROOT / "ktv.sqlite3"
-DEFAULT_COOKIE_FILE = PROJECT_ROOT / ".private" / "bilibili.cookies.txt"
-DEFAULT_LOGIN_PENDING_FILE = PROJECT_ROOT / ".private" / "bilibili-login.json"
-DEFAULT_LOGIN_PENDING_COOKIE_FILE = (
-    PROJECT_ROOT / ".private" / "bilibili-login.cookies.txt"
+from .library_portability import (
+    migrate_portable_library,
+    reindex_portable_library,
+    write_lyrics_sidecar,
 )
-DEFAULT_LOGIN_QR_FILE = PROJECT_ROOT / ".private" / "bilibili-login-qr.png"
+
+
+PROJECT_ROOT = Path(
+    os.environ.get("KTV_PROJECT_ROOT", Path(__file__).resolve().parent.parent)
+).expanduser().resolve()
+WEB_ROOT = Path(
+    os.environ.get("KTV_WEB_ROOT", PROJECT_ROOT / "web")
+).expanduser().resolve()
+MEDIA_ROOT = Path(
+    os.environ.get("KTV_MEDIA_ROOT", PROJECT_ROOT / "library")
+).expanduser().resolve()
+PRIVATE_ROOT = Path(
+    os.environ.get("KTV_PRIVATE_ROOT", PROJECT_ROOT / ".private")
+).expanduser().resolve()
+CATALOG_PATH = Path(
+    os.environ.get("KTV_CATALOG_PATH", MEDIA_ROOT / "ktv.sqlite3")
+).expanduser().resolve()
+STORAGE_STATE_FILE = Path(
+    os.environ.get("KTV_STORAGE_STATE_FILE", PROJECT_ROOT / ".storage-state.json")
+).expanduser().resolve()
+DEFAULT_COOKIE_FILE = PRIVATE_ROOT / "bilibili.cookies.txt"
+DEFAULT_LOGIN_PENDING_FILE = PRIVATE_ROOT / "bilibili-login.json"
+DEFAULT_LOGIN_PENDING_COOKIE_FILE = (
+    PRIVATE_ROOT / "bilibili-login.cookies.txt"
+)
+DEFAULT_LOGIN_QR_FILE = PRIVATE_ROOT / "bilibili-login-qr.svg"
 DEFAULT_ROOM_ID = "03"
 ROOM_SESSION_COOKIE = "shengyu_ktv_session"
 HOST_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -95,7 +122,7 @@ def _storage_file_kind(path: Path) -> str:
     return "other"
 
 
-def _collect_storage_summary(media_root: Path) -> dict[str, int]:
+def _collect_storage_summary(media_root: Path) -> dict[str, Any]:
     """Return real disk and library usage without trusting UI placeholders.
 
     The disk figures describe the volume which contains ``library``.  Media
@@ -144,7 +171,7 @@ def _collect_storage_summary(media_root: Path) -> dict[str, int]:
             pass
 
     library_bytes = sum(totals.values())
-    return {
+    summary: dict[str, Any] = {
         "totalBytes": total_bytes,
         "freeBytes": free_bytes,
         "usedBytes": used_bytes,
@@ -155,6 +182,36 @@ def _collect_storage_summary(media_root: Path) -> dict[str, int]:
         "cachedSongCount": len(cached_song_ids),
         "updatedAt": int(time.time() * 1000),
     }
+    try:
+        storage_state = json.loads(STORAGE_STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        storage_state = {}
+    if isinstance(storage_state, dict):
+        summary.update(
+            {
+                key: storage_state[key]
+                for key in (
+                    "volumeId",
+                    "displayName",
+                    "mode",
+                    "removable",
+                    "supportsKeepOnUninstall",
+                )
+                if key in storage_state
+            }
+        )
+    root_available = root.is_dir()
+    configured_mode = str(summary.get("mode") or "")
+    summary["mounted"] = root_available and configured_mode != "offline"
+    summary["writable"] = bool(
+        summary["mounted"] and os.access(root, os.W_OK)
+    )
+    if not summary["mounted"]:
+        summary["mode"] = "offline"
+        summary["totalBytes"] = 0
+        summary["freeBytes"] = 0
+        summary["usedBytes"] = 0
+    return summary
 
 
 def _local_ipv4_addresses() -> frozenset[str]:
@@ -857,7 +914,7 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
             **room_snapshot,
         }
 
-    def _storage_summary(self) -> dict[str, int]:
+    def _storage_summary(self) -> dict[str, Any]:
         """Use a tiny shared cache so recurring room snapshots stay cheap."""
         now = time.monotonic()
         lock = getattr(self.server, "storage_summary_lock", None)
@@ -872,6 +929,19 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
             payload = _collect_storage_summary(MEDIA_ROOT)
             self.server.storage_summary_cache = (now, payload)
             return dict(payload)
+
+    @staticmethod
+    def _storage_volumes_payload() -> dict[str, Any]:
+        try:
+            payload = storage_volumes()
+        except AndroidStorageUnavailable:
+            if os.environ.get("KTV_ANDROID_RUNTIME") == "1":
+                raise
+            return desktop_storage_state(MEDIA_ROOT)
+        payload = dict(payload)
+        payload["android"] = True
+        payload["supportsSelection"] = True
+        return payload
 
     def _invalidate_storage_summary(self) -> None:
         lock = getattr(self.server, "storage_summary_lock", None)
@@ -1001,7 +1071,11 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
         if request_path.startswith("/api/"):
             self.send_header("Cache-Control", "no-store")
         elif request_path.endswith((".html", ".js", ".css")) or request_path == "/":
-            self.send_header("Cache-Control", "no-cache")
+            # The Android all-in-one APK may keep WebView's HTTP cache across an
+            # in-place app update, while packaged asset mtimes are unchanged.
+            # Never let an upgraded APK run an older app shell or navigation
+            # script after a 304 revalidation.
+            self.send_header("Cache-Control", "no-store")
         else:
             self.send_header("Cache-Control", "public, max-age=3600")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1043,31 +1117,50 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
             else host.rsplit(":", 1)[0]
         )
         if host_name in {"localhost", "127.0.0.1", "::1"}:
-            join_host = getattr(self.server, "join_host", "")
+            provider = getattr(self.server, "join_host_provider", None)
+            if callable(provider):
+                try:
+                    join_host = provider()
+                except Exception:
+                    join_host = ""
+            else:
+                join_host = getattr(self.server, "join_host", "")
             if join_host:
                 host = f"{join_host}:{self.server.server_port}"
+            elif os.environ.get("KTV_ANDROID_RUNTIME") == "1":
+                return ""
         join_token, _ = self._get_join_token(room_id)
         encoded_token = urllib.parse.quote(join_token, safe="")
         return f"http://{host}/room/{room_id}?join={encoded_token}"
 
     def _send_join_qr(self, room_id: str = DEFAULT_ROOM_ID) -> None:
+        join_url = self._join_url(room_id)
+        if not join_url:
+            self._send_error_json(
+                "未检测到可供手机访问的局域网地址",
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
         qr = qrcode.QRCode(
             version=4,
             error_correction=ERROR_CORRECT_Q,
             box_size=4,
             border=3,
         )
-        qr.add_data(self._join_url(room_id))
+        qr.add_data(join_url)
         qr.make(fit=True)
         image = qr.make_image(
+            image_factory=SvgPathFillImage,
             fill_color="#07111f",
             back_color="#ffffff",
         )
         output = io.BytesIO()
-        image.save(output, format="PNG")
+        image.save(output)
         encoded = output.getvalue()
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("Pragma", "no-cache")
         self.send_header("Content-Length", str(len(encoded)))
         self.send_header("Vary", "Host")
         self.end_headers()
@@ -1099,7 +1192,7 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
             )
             return
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
@@ -1343,7 +1436,7 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
                     self._bootstrap_payload(session, room_id=room_id)
                 )
                 return
-            if parsed.path == "/api/join-qr.png":
+            if parsed.path == "/api/join-qr.svg":
                 self._require_room_session(
                     DEFAULT_ROOM_ID,
                     roles={"host"},
@@ -1364,7 +1457,7 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
                     }
                 )
                 return
-            if parsed.path == "/api/bilibili/login/qr.png":
+            if parsed.path == "/api/bilibili/login/qr.svg":
                 self._require_room_session(
                     DEFAULT_ROOM_ID,
                     roles={"host"},
@@ -1400,6 +1493,13 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
                 self._send_json(
                     {"songs": self.state.search_songs(query)}
                 )
+                return
+            if parsed.path == "/api/storage/volumes":
+                self._require_room_session(
+                    DEFAULT_ROOM_ID,
+                    roles={"host"},
+                )
+                self._send_json(self._storage_volumes_payload())
                 return
             if parsed.path == "/api/jobs":
                 self._require_room_session(
@@ -1484,6 +1584,9 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
             return
         except RoomPermissionError as exc:
             self._send_error_json(str(exc), HTTPStatus.FORBIDDEN)
+            return
+        except AndroidStorageUnavailable as exc:
+            self._send_error_json(str(exc), HTTPStatus.SERVICE_UNAVAILABLE)
             return
         except (ValueError, KeyError) as exc:
             self._send_error_json(
@@ -1587,6 +1690,56 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
                         ),
                     },
                     HTTPStatus.CREATED,
+                )
+                return
+            if parsed.path == "/api/storage/select":
+                self._require_room_session(
+                    DEFAULT_ROOM_ID,
+                    roles={"host"},
+                )
+                volume_id = str(payload.get("volumeId") or "").strip()
+                action = str(payload.get("action") or "switch").strip()
+                if action not in {"switch", "migrate"}:
+                    raise ValueError("存储操作只能是 switch 或 migrate")
+                volumes_payload = storage_volumes()
+                target = next(
+                    (
+                        item
+                        for item in volumes_payload.get("volumes", [])
+                        if isinstance(item, dict)
+                        and str(item.get("id") or "") == volume_id
+                    ),
+                    None,
+                )
+                if target is None:
+                    raise ValueError("找不到所选存储设备，请重新插拔后刷新")
+                if not target.get("mounted") or not target.get("writable"):
+                    raise ValueError("所选存储设备当前未挂载或不可写")
+                if volume_id == str(volumes_payload.get("selectedVolumeId") or ""):
+                    if action == "migrate":
+                        raise ValueError("源曲库与目标曲库相同，无需迁移")
+                    self._send_json(
+                        {"ok": True, "restartRequired": False, "unchanged": True}
+                    )
+                    return
+                migration: dict[str, Any] | None = None
+                if action == "migrate":
+                    if not target.get("removable"):
+                        raise ValueError("内置存储只用于小型临时曲库，不接收整库迁移")
+                    target_library = str(target.get("libraryPath") or "").strip()
+                    if not target_library or not Path(target_library).is_absolute():
+                        raise ValueError("Android 返回的目标曲库路径无效")
+                    migration = migrate_portable_library(
+                        store=self.store,
+                        source_root=MEDIA_ROOT,
+                        target_root=Path(target_library),
+                    )
+                selection = select_storage_volume(volume_id)
+                self._send_json(
+                    {
+                        **selection,
+                        "migration": migration,
+                    }
                 )
                 return
             if parsed.path == "/api/imports":
@@ -1751,6 +1904,15 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
                     ),
                     match_score=1.0,
                 )
+                if not write_lyrics_sidecar(
+                    MEDIA_ROOT,
+                    song_id,
+                    candidate.public_dict(),
+                    store=self.store,
+                ):
+                    raise RuntimeError(
+                        "歌曲硬盘未连接，歌词未保存；不会只写入内部索引"
+                    )
                 selected = self.store.save_lyrics(song_id, candidate)
                 self._send_json({"lyrics": selected})
                 return
@@ -1792,10 +1954,16 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
                     or not parse_lrc(candidate.lyric)
                 ):
                     raise ValueError("歌词候选缺少有效的同步歌词")
-                selected = self.store.save_lyrics(
+                if not write_lyrics_sidecar(
+                    MEDIA_ROOT,
                     song_id,
-                    candidate,
-                )
+                    candidate.public_dict(),
+                    store=self.store,
+                ):
+                    raise RuntimeError(
+                        "歌曲硬盘未连接，歌词未保存；不会只写入内部索引"
+                    )
+                selected = self.store.save_lyrics(song_id, candidate)
                 self._send_json({"lyrics": selected})
                 return
             queue_match = re.fullmatch(
@@ -2119,6 +2287,8 @@ def serve_web(
     *,
     open_browser: bool = False,
     public_host: str | None = None,
+    join_host_provider: Callable[[], str] | None = None,
+    shutdown_event: threading.Event | None = None,
 ) -> None:
     if not WEB_ROOT.is_dir() or not (WEB_ROOT / "index.html").is_file():
         raise FileNotFoundError(f"找不到前端资源：{WEB_ROOT}")
@@ -2126,12 +2296,20 @@ def serve_web(
         raise ValueError("端口必须在 1–65535 之间")
 
     store = LibraryStore(CATALOG_PATH)
+    recovered = reindex_portable_library(store, MEDIA_ROOT)
+    if recovered["songs"]:
+        print(
+            "已从曲库清单校验/恢复 "
+            f"{recovered['songs']} 首歌曲、{recovered['lyrics']} 份歌词。"
+        )
     store.ensure_room(DEFAULT_ROOM_ID)
     state = DemoState()
     importer = ImportManager(
         store=store,
         media_root=MEDIA_ROOT,
         cookie_file=DEFAULT_COOKIE_FILE,
+        allow_unavailable=os.environ.get("KTV_ANDROID_RUNTIME") == "1",
+        resume_pending=MEDIA_ROOT.is_dir(),
     )
     state.merge_songs(store.list_songs())
     state.merge_tasks(store.list_jobs())
@@ -2160,9 +2338,14 @@ def serve_web(
     join_host = (public_host or "").strip()
     if join_host and not re.fullmatch(r"[0-9A-Za-z.\-]{1,253}", join_host):
         raise ValueError("public_host 必须是主机名或 IPv4 地址")
-    if host in {"0.0.0.0", "::"} and not join_host:
+    if (
+        host in {"0.0.0.0", "::"}
+        and not join_host
+        and join_host_provider is None
+    ):
         join_host = _detect_lan_ipv4() or ""
     server.join_host = join_host
+    server.join_host_provider = join_host_provider
     is_wildcard_host = host in {"0.0.0.0", "::"}
     controller_host = "127.0.0.1" if is_wildcard_host else host
     if ":" in controller_host and not controller_host.startswith("["):
@@ -2184,7 +2367,12 @@ def serve_web(
     if open_browser:
         webbrowser.open(url)
     try:
-        server.serve_forever(poll_interval=0.25)
+        if shutdown_event is None:
+            server.serve_forever(poll_interval=0.25)
+        else:
+            server.timeout = 0.25
+            while not shutdown_event.is_set():
+                server.handle_request()
     except KeyboardInterrupt:
         print("\n正在停止界面服务…")
     finally:

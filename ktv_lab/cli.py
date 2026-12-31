@@ -7,6 +7,7 @@ import re
 import sys
 from pathlib import Path
 
+from .audio import FINAL_AUDIO_BITRATE_KBPS, validate_final_audio_bitrate
 from .auth import poll_qr_login, start_qr_login, verify_login
 from .bilibili import (
     BilibiliError,
@@ -17,6 +18,8 @@ from .bilibili import (
     download_video,
     resolve_video,
 )
+from .catalog import LibraryStore
+from .compaction import LibraryAudioCompactor
 from .separation import default_assets_root, separate_media
 from .webapp import serve_web
 
@@ -27,7 +30,7 @@ OUTPUTS_DIR = PROJECT_ROOT / "outputs"
 DEFAULT_COOKIE_FILE = PRIVATE_DIR / "bilibili.cookies.txt"
 DEFAULT_PENDING_FILE = PRIVATE_DIR / "bilibili-login.json"
 DEFAULT_PENDING_COOKIE_FILE = PRIVATE_DIR / "bilibili-login.cookies.txt"
-DEFAULT_QR_FILE = PRIVATE_DIR / "bilibili-login-qr.png"
+DEFAULT_QR_FILE = PRIVATE_DIR / "bilibili-login-qr.svg"
 
 
 def _cookie_file_for(args: argparse.Namespace) -> Path | None:
@@ -77,17 +80,45 @@ def _print_resource(resource: VideoResource) -> None:
         )
 
 
-def _print_result(result) -> None:
+def _print_result(
+    result,
+    *,
+    final_tracks: dict[str, Path] | None = None,
+) -> None:
+    tracks = final_tracks or {
+        "original": result.original,
+        "accompaniment": result.accompaniment,
+        "vocals": result.vocals,
+    }
     print(f"\nKTV 音轨已生成：{result.original.parent}")
-    print(f"  原唱：{result.original.name}")
-    print(f"  伴奏：{result.accompaniment.name}")
-    print(f"  人声：{result.vocals.name}")
+    print(f"  原唱：{tracks['original'].name}")
+    print(f"  伴奏：{tracks['accompaniment'].name}")
+    if vocals := tracks.get("vocals"):
+        print(f"  人声（仅调试保留）：{vocals.name}")
     print(f"  清单：{result.manifest.name}")
     print(
         f"  时长 {result.audio.duration_seconds:.1f} 秒，"
         f"{result.chunks} 块，总耗时 {result.elapsed_seconds:.2f} 秒，"
         f"RTF {result.real_time_factor:.4f}"
     )
+
+
+def _compact_separator_output(output_dir: Path) -> dict[str, Path]:
+    """Finalize one direct CLI separation output without a song catalog."""
+    compactor = LibraryAudioCompactor(
+        store=None,
+        media_root=output_dir.parent,
+    )
+    plan = compactor.plan_directory(output_dir)
+    if plan is None:
+        raise RuntimeError("分离结果中没有可压缩的最终 WAV 音轨")
+    if not plan.can_apply:
+        raise RuntimeError("；".join(plan.issues))
+    compactor.apply(plan)
+    return {
+        "original": output_dir / "00_original.m4a",
+        "accompaniment": output_dir / "01_accompaniment.m4a",
+    }
 
 
 def command_inspect(args: argparse.Namespace) -> int:
@@ -123,7 +154,10 @@ def command_separate(args: argparse.Namespace) -> int:
             "input_name": source.name,
         },
     )
-    _print_result(result)
+    final_tracks = (
+        None if args.keep_wav else _compact_separator_output(output_dir)
+    )
+    _print_result(result, final_tracks=final_tracks)
     return 0
 
 
@@ -204,7 +238,91 @@ def command_prepare(args: argparse.Namespace) -> int:
         overlap_seconds=args.overlap_seconds,
         source_metadata=source_metadata,
     )
-    _print_result(result)
+    final_tracks = (
+        None if args.keep_wav else _compact_separator_output(output_dir)
+    )
+    _print_result(result, final_tracks=final_tracks)
+    return 0
+
+
+def _format_bytes(value: int) -> str:
+    units = ("B", "KB", "MB", "GB", "TB")
+    amount = float(value)
+    for unit in units:
+        if amount < 1024 or unit == units[-1]:
+            if unit == "B":
+                return f"{int(amount)} {unit}"
+            return f"{amount:.1f} {unit}"
+        amount /= 1024
+    return f"{amount:.1f} TB"
+
+
+def command_compact_library_audio(args: argparse.Namespace) -> int:
+    library = args.library.resolve()
+    bitrate_kbps = validate_final_audio_bitrate(args.bitrate_kbps)
+    # A preview must not create a database or alter an existing library.  The
+    # catalog is opened only for an explicit migration, when it is needed to
+    # update playback URLs and build records.
+    store = LibraryStore(library / "ktv.sqlite3") if args.apply else None
+    compactor = LibraryAudioCompactor(
+        store=store,
+        media_root=library,
+        bitrate_kbps=bitrate_kbps,
+    )
+    plans = compactor.plan()
+    ready_plans = [plan for plan in plans if plan.can_apply]
+    blocked_plans = [plan for plan in plans if not plan.can_apply]
+
+    print(f"曲库目录：{library}")
+    if not plans:
+        print("没有找到需要转换的最终 WAV 音轨。")
+        return 0
+    for plan in ready_plans:
+        print(
+            f"可转换 {plan.song_id}：{len(plan.tracks)} 条 WAV，"
+            f"{_format_bytes(plan.source_bytes)} → 约 "
+            f"{_format_bytes(plan.estimated_output_bytes)}，"
+            f"预计节省 {_format_bytes(plan.estimated_reclaimed_bytes)}"
+        )
+    for plan in blocked_plans:
+        print(f"跳过 {plan.song_id}：{'；'.join(plan.issues)}")
+
+    source_total = sum(plan.source_bytes for plan in ready_plans)
+    estimated_total = sum(plan.estimated_output_bytes for plan in ready_plans)
+    print(
+        f"合计：{len(ready_plans)} 首可转换，"
+        f"{_format_bytes(source_total)} → 约 {_format_bytes(estimated_total)}，"
+        f"预计节省 {_format_bytes(max(0, source_total - estimated_total))}"
+    )
+    if not args.apply:
+        print(
+            "这是预览，未写入或删除任何媒体文件。确认后请加 --apply 执行。"
+        )
+        return 0
+
+    failures = 0
+    retained = 0
+    for plan in ready_plans:
+        try:
+            result = compactor.apply(plan)
+        except (OSError, RuntimeError, ValueError) as exc:
+            failures += 1
+            print(f"失败 {plan.song_id}：{exc}", file=sys.stderr)
+            continue
+        print(
+            f"完成 {result.song_id}：输出 "
+            f"{_format_bytes(result.output_bytes)}，"
+            f"已释放 {_format_bytes(result.reclaimed_bytes)}"
+        )
+        if result.retained_source_files:
+            retained += len(result.retained_source_files)
+            print(
+                "警告：以下旧音轨/处理输入未能删除，M4A 和播放路径已更新："
+                + "、".join(path.name for path in result.retained_source_files),
+                file=sys.stderr,
+            )
+    if failures or retained or blocked_plans:
+        return 1
     return 0
 
 
@@ -296,6 +414,14 @@ def _add_separator_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_final_audio_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--keep-wav",
+        action="store_true",
+        help="保留未压缩 WAV，仅用于分离调试；默认生成节省空间的 AAC/M4A",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ktv-lab",
@@ -337,6 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_auth_arguments(prepare_parser)
     _add_separator_arguments(prepare_parser)
+    _add_final_audio_arguments(prepare_parser)
     prepare_parser.set_defaults(handler=command_prepare)
 
     separate_parser = subparsers.add_parser(
@@ -350,7 +477,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="输出目录；默认 outputs/输入文件名",
     )
     _add_separator_arguments(separate_parser)
+    _add_final_audio_arguments(separate_parser)
     separate_parser.set_defaults(handler=command_separate)
+
+    compact_parser = subparsers.add_parser(
+        "compact-library-audio",
+        help="将已入库的最终 WAV 音轨安全转换为低码率 AAC/M4A",
+    )
+    compact_parser.add_argument(
+        "--library",
+        type=Path,
+        default=PROJECT_ROOT / "library",
+        help="曲库目录，默认 library",
+    )
+    compact_parser.add_argument(
+        "--bitrate-kbps",
+        type=int,
+        default=FINAL_AUDIO_BITRATE_KBPS,
+        help=(
+            "最终 AAC 码率，默认 "
+            f"{FINAL_AUDIO_BITRATE_KBPS} kbps（优先节省空间）"
+        ),
+    )
+    compact_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="确认创建 M4A、更新元数据并删除已替换的 WAV；不带此项只预览",
+    )
+    compact_parser.set_defaults(handler=command_compact_library_audio)
 
     inspect_parser = subparsers.add_parser(
         "inspect",

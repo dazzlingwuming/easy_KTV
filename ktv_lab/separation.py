@@ -58,15 +58,10 @@ class SeparationAssets:
                 / ACCOMPANIMENT_MODEL_NAME
             ),
         )
-        missing = [
-            path
-            for path in (
-                assets.executable,
-                assets.vocals_model,
-                assets.accompaniment_model,
-            )
-            if not path.is_file()
-        ]
+        required = [assets.vocals_model, assets.accompaniment_model]
+        if os.environ.get("KTV_ANDROID_RUNTIME") != "1":
+            required.insert(0, assets.executable)
+        missing = [path for path in required if not path.is_file()]
         if missing:
             details = "\n".join(f"- {path}" for path in missing)
             raise FileNotFoundError(f"轻量分离资产不完整：\n{details}")
@@ -89,11 +84,24 @@ class SeparationResult:
 
 
 def default_assets_root() -> Path:
+    configured = os.environ.get("KTV_SEPARATOR_ASSETS", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
     return (
         Path(__file__).resolve().parent.parent
         / ".private"
         / "lightweight-separation"
     )
+
+
+def _android_separator_runner():
+    if os.environ.get("KTV_ANDROID_RUNTIME") != "1":
+        return None
+    try:
+        from .android_separator import separate_chunk
+    except ImportError as exc:  # pragma: no cover - only available in the APK
+        raise RuntimeError("Android 人声分离运行库不可用") from exc
+    return separate_chunk
 
 
 def _chunk_starts(
@@ -326,6 +334,20 @@ def _run_model_chunk(
     input_path = cli_root / session_relative / "input.wav"
     vocals_path = cli_root / session_relative / "vocals.wav"
     accompaniment_path = cli_root / session_relative / "accompaniment.wav"
+    android_runner = _android_separator_runner()
+    if android_runner is not None:
+        started = time.perf_counter()
+        android_runner(
+            input_path=input_path,
+            vocals_path=vocals_path,
+            accompaniment_path=accompaniment_path,
+            vocals_model=model_dir / VOCALS_MODEL_NAME,
+            accompaniment_model=model_dir / ACCOMPANIMENT_MODEL_NAME,
+            threads=threads,
+        )
+        elapsed = time.perf_counter() - started
+        return elapsed
+
     command = [
         str(runtime / EXECUTABLE_NAME),
         f"--spleeter-vocals={model_dir / VOCALS_MODEL_NAME}",

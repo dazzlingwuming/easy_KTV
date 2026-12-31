@@ -33,8 +33,8 @@ The source-separation runtime is from the k2-fsa sherpa-onnx project:
 https://github.com/k2-fsa/sherpa-onnx
 
 sherpa-onnx is distributed under the Apache License 2.0. The retained Windows
-runtime is from the v1.13.4 release. See the upstream repository for the full
-license and notices.
+runtime and the Android ARM C API libraries are from the v1.13.4 release. The
+Android build packages the upstream license under `assets/legal`.
 
 ## Spleeter
 
@@ -48,7 +48,7 @@ notices.
 
 ## Other runtime components
 
-The minimal runtime also contains ONNX Runtime, and media decoding uses FFmpeg
-through imageio-ffmpeg. Before distributing a binary product, include the
-license texts and notices required by the exact ONNX Runtime and FFmpeg builds
-that are shipped.
+The minimal runtime also contains ONNX Runtime. Desktop media decoding uses
+FFmpeg through imageio-ffmpeg; the Android APK instead uses Android MediaCodec
+and does not bundle FFmpeg. The Android build packages the relevant upstream
+runtime and model license texts under `assets/legal`.

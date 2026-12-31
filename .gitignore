@@ -8,3 +8,11 @@ __pycache__/
 outputs/
 library/
 *.m4s
+.android-cache/
+.android-sdk/
+.gradle/
+android-tv/.gradle/
+android-tv/local.properties
+android-tv/vendor/
+android-tv/app/build/
+android-tv/build/

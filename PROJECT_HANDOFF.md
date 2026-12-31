@@ -1,15 +1,37 @@
 # KTV 低配版：项目总览与交接文档
 
-更新日期：2026-07-26
-当前阶段：0.7；P0-B 持久化房间、P0-C 可恢复导入任务主干与 Web Bilibili 扫码登录已落地；真实 B站搜索/导入、SQLite、歌词、Web 双音轨播放器及房间同步已接通
+更新日期：2026-07-31
+当前阶段：0.8.4；一体 Android TV APK 已加入外置 SSD 曲库、按卷独立索引、便携歌曲目录和断盘保护
 
 ## 下一阶段必读
+
+外置 SSD 曲库的最终契约、便携目录、卸载保留行为和真机验收顺序见
+[docs/EXTERNAL_SSD_LIBRARY_0_8_4_IMPLEMENTATION.md](docs/EXTERNAL_SSD_LIBRARY_0_8_4_IMPLEMENTATION.md)。
+不要按挂载数组位置自动选盘，不要在当前盘缺失时偷偷回退内置存储，也不要把 SQLite、WAV、
+vocals 或重复源音频放进最终歌曲目录。2026-07-31 已完成 45 项单元测试、800×360 浏览器回归和
+0.8.4 APK 构建/签名检查；当时没有 ADB 设备或实体 SSD，真实插拔与卸载保留提示仍待机顶盒验收。
 
 局域网手机点歌、主控会话、歌词滚动推进、真实存储信息和 MV 控件修正已在 0.7.3 落地；接手这些部分前请阅读
 [docs/LAN_LYRICS_STORAGE_0_7_3_IMPLEMENTATION.md](docs/LAN_LYRICS_STORAGE_0_7_3_IMPLEMENTATION.md)：不要将 `127.0.0.1` 误解为手机地址；歌词必须按单侧滚动替换推进，不要恢复整组切换或静态存储占位数字。
 
-机顶盒 APK 的可行性与实施顺序见
-[docs/ANDROID_TV_APK_FEASIBILITY.md](docs/ANDROID_TV_APK_FEASIBILITY.md)。当前 Windows/Python 原型不能直接变成可用 APK；应复用 Web 界面，并逐步迁移播放与本地存储到 Android 原生层。
+机顶盒一体 APK 的当前结构、构建方式和设备验收顺序见
+[docs/ANDROID_TV_APK_FEASIBILITY.md](docs/ANDROID_TV_APK_FEASIBILITY.md)。工程位于 `android-tv/`：
+APK 内嵌现有 Python 后端和 Web 界面，音频改走 Android MediaCodec，分离通过 Python `ctypes`
+直接调用 ARM sherpa-onnx C API；不要再恢复 Windows EXE、`cmd.exe` 或 Android/云端双后端方案。
+2026-07-26 已从当前中文仓库路径实际完成 `assembleDebug`，并验证 universal APK 的 v2 签名、
+zipalign、Android TV 清单、两种 ARM 原生库、双 ONNX 模型和内嵌 Web 资源。当前仅剩目标机顶盒上的
+启动、扫码、下载、分离、切轨和性能实测，不能把“已构建”写成“已通过真机验收”。
+
+曲库空间优先的最终音轨已在 0.7.4 落地：分离过程仍使用临时 WAV，但新导入最终保存 96 kbps AAC/M4A；现有曲库必须先用只读预览确认，再显式执行迁移，不能在代码升级时自动删改用户媒体。接手这部分前请阅读 [docs/SPACE_SAVING_AUDIO_0_7_4_IMPLEMENTATION.md](docs/SPACE_SAVING_AUDIO_0_7_4_IMPLEMENTATION.md)。不要恢复“音频总大小必须小于视频”的硬性规则，个人曲库只以节省空间与可播放性为准。
+Android 0.8.3 已修复同步 MediaCodec 每取一个 AAC 包前重复等待输入缓冲区的问题，并加入
+单轨 5% 进度及后台处理低功耗页面样式；修正前 243.275 秒真机音轨实测每条需 132–133 秒，
+修正后的倍速仍须在设备重新连接后从 `EasyKtvMedia` 日志复核，不能把本地构建通过写成真机
+性能验收通过。`android-tv/scripts/benchmark-aac.ps1` 会安装独立测试 APK，跑 60 秒同路径基准并
+采集前后温度摘要。
+
+手机横屏侧栏已改为“品牌固定、菜单区独立纵向滚动”。2026-07-26 在 800×360 视口实测菜单
+可从 `scrollTop=0` 滑到 `156`，底部“任务/设置”完整露出且“设置”可正常进入；不要再把
+`.side-nav` 本身恢复成无滚动的裁切容器。
 
 本文件记录 0.4 媒体闭环、0.5 房间状态、0.6 导入可靠性与 0.7 Web Bilibili 扫码登录实现。继续开发成熟 KTV 能力前，请先阅读
 [docs/NEXT_PHASE_MATURE_KTV_GAP_ANALYSIS.md](docs/NEXT_PHASE_MATURE_KTV_GAP_ANALYSIS.md)：
@@ -98,24 +120,31 @@ playurl API ─→ DASH 视频 + regular / Dolby / FLAC DASH 音频列表
 音频：选定最高档，带 Referer 和本地 Cookie 下载 M4S
       │
       ▼
-FFmpeg ─→ 44.1 kHz / stereo / PCM16 原唱 WAV
+FFmpeg ─→ 临时 44.1 kHz / stereo / PCM16 原唱 WAV
       │
-      ├──────────────────────────→ 00_original.wav
+      ├──────────────────────────→ 00_original.wav（临时）
       │
       ▼
 11 秒窗口、9 秒步长 ─→ Spleeter FP16 CPU
       │
       ├─→ 分块 accompaniment ─┐
       └─→ 分块 vocals ────────┤ 流式交叉淡化并校准长度
-                               ├─→ 01_accompaniment.wav
-                               └─→ 02_vocals.wav
+                               ├─→ 01_accompaniment.wav（临时）
+                               └─→ 02_vocals.wav（临时）
+                                        │
+                                        ▼
+                              96 kbps AAC/M4A 最终入库
+                               ├─→ 00_original.m4a
+                               └─→ 01_accompaniment.m4a
+
+                         vocals WAV 与下载源音频在校验后删除
 ```
 
 播放器不调用模型。它只读取清单，在同一媒体时间点切换：
 
 ```text
-原唱模式: 00_original.wav
-伴奏模式: 01_accompaniment.wav
+原唱模式: 00_original.m4a
+伴奏模式: 01_accompaniment.m4a
 ```
 
 切换建议：先让目标音轨 seek 到当前时间并完成预缓冲，再在 50–150 ms 内交叉淡化，
@@ -128,13 +157,14 @@ KTV_低配版/
 ├─ ktv_lab/
 │  ├─ auth.py          Bilibili 扫码登录和 Cookie 校验
 │  ├─ bilibili.py      搜索、BVID、WBI playurl、DASH 选择和 CDN 下载
-│  ├─ audio.py         FFmpeg 规范化解码及 WAV 格式检查
+│  ├─ audio.py         FFmpeg 规范化解码、WAV 检查与 AAC/M4A 最终编码
 │  ├─ separation.py    模型资产发现、分块推理、流式拼接、清单生成
 │  ├─ catalog.py       SQLite 歌曲、任务和歌词持久化
+│  ├─ compaction.py    已入库 WAV 的预览/显式 AAC 迁移
 │  ├─ importer.py      串行 B站下载与音轨生成任务
 │  ├─ lyrics.py        三源歌词搜索、评分、逐行/逐字解析
 │  ├─ webapp.py        本地 API、媒体 Range 与静态页面服务
-│  ├─ cli.py           prepare/separate/inspect/login 命令
+│  ├─ cli.py           prepare/separate/inspect/login/compact-library-audio 命令
 │  └─ __main__.py      `python -m ktv_lab` 入口
 ├─ tests/
 │  └─ test_core.py     BVID、音频选择、分块和拼接单元测试
@@ -166,7 +196,7 @@ python -m venv .venv
 项目运行依赖只有：
 
 - `imageio-ffmpeg`：附带 FFmpeg，用于媒体解码
-- `qrcode[pil]`：生成 Bilibili 登录二维码
+- `qrcode` SVG 工厂：生成 Bilibili 登录和手机点歌二维码，不依赖 Pillow
 
 模型推理由本地 exe + ONNX Runtime 完成。Python 不需要 NumPy、SciPy、PyTorch、
 TensorFlow 或 CUDA。
@@ -231,14 +261,18 @@ Cookie 和 CDN 签名 URL 都不得出现在 API、前端、日志或文档示�
 
 ```text
 song/
-├─ source_audio_<id>.m4s  仅 prepare 命令产生，保留下载源
-├─ 00_original.wav        原唱播放轨
-├─ 01_accompaniment.wav   伴奏播放轨
-├─ 02_vocals.wav          人声轨，暂供调试/后续功能
-└─ manifest.json          来源、音频格式、参数、耗时、文件映射
+├─ source_video_<id>_*.m4s  MV（存在时，保持下载格式）
+├─ 00_original.m4a        原唱播放轨（96 kbps AAC）
+├─ 01_accompaniment.m4a   伴奏播放轨（96 kbps AAC）
+├─ cover.*                本地封面或离线 SVG 占位图
+├─ lyrics.json            已选歌词（选择后生成）
+└─ manifest.json          来源、相对路径、长度与 SHA-256
 ```
 
-三个 WAV 必须同时满足：
+`source_audio_*`、`02_vocals.*` 和 PCM WAV 都是处理期临时文件，不属于 0.8.4 便携曲库契约。
+0.7.4 曾把 vocals M4A 和下载源音频保留在最终目录；该旧约定已被外置 SSD 空间优先方案取代。
+
+分离阶段的三个临时 WAV 必须同时满足：
 
 - 44,100 Hz
 - 2 声道
@@ -400,15 +434,19 @@ Android/C++ 版不应复制这套 Windows workaround；使用应用私有 ASCII 
 
 ## 12. 下一位开发者的优先任务
 
-### P0：把验证 CLI 变成可部署的分离引擎
+### 0.8 已完成：APK 内可部署分离引擎
 
-1. 直接集成 sherpa-onnx C/C++ source-separation API。
-2. 进程启动时创建一次 `SherpaOnnxOfflineSourceSeparation`，所有分块复用会话。
-3. 为 arm64-v8a 构建或取得 Android 运行库。
-4. 保持 11 s/2 s 默认值可配置，并复刻当前尾部补齐和交叉淡化规则。
-5. 在 2 GB、4 GB 真实设备上测峰值 RSS、RTF、温控降频和连续处理多首歌。
+1. `android-tv/` 已取得官方 sherpa-onnx v1.13.4 的 `arm64-v8a`、`armeabi-v7a`
+   `libonnxruntime.so` 和 `libsherpa-onnx-c-api.so`。
+2. `ktv_lab/android_separator.py` 通过 `ctypes` 直接调用 source-separation C API。
+3. `SherpaOnnxOfflineSourceSeparation` 按模型路径和线程数缓存，所有分块和连续歌曲复用会话。
+4. Android 继续复用 11 s/2 s、尾部补齐、等长校验和交叉淡化规则。
+5. Android 使用 MediaCodec 解码和 AAC/M4A 收尾，不打包 Windows EXE、DLL、`cmd.exe`
+   或整个 `.venv`。
 
-不要把 Python、当前 Windows exe 或整个 `.venv` 打包进机顶盒。
+下一步不是重写分离器，而是在 2 GB、4 GB 真实设备上测峰值 RSS、RTF、温控降频和
+连续处理多首歌。APK 内嵌的是经过筛选的 `ktv_lab` Python 源码和 Chaquopy 运行时，
+这是当前单 APK 决策的一部分。
 
 ### P0：完成媒体资源包
 
@@ -424,9 +462,10 @@ Android/C++ 版不应复制这套 Windows workaround；使用应用私有 ASCII 
 建议先用一个视频文件加两个独立音频文件，播放器实现更直观；稳定后再评估是否 mux
 成多音轨 MP4/MKV。
 
-### P0：播放器切换
+### P1：可选的原生播放器加固
 
-Android 建议使用 Media3/ExoPlayer：
+0.8 首版 APK 复用当前 WebView 视频 + 双音轨播放器和持续漂移校正。目标盒子若出现
+WebView 解码、音频焦点或长时间同步问题，再迁移到 Media3/ExoPlayer：
 
 - 视频时间轴作为主时钟；
 - 原唱和伴奏预先打开；
@@ -474,14 +513,14 @@ asset 哈希及 staging 发布。剩余工作是：
 
 - Spleeter 是轻量模型，复杂和声、混响、现场录音仍可能泄漏人声或损失乐器。
 - 382 MB 是当前 Windows x64 分块测试的峰值私有内存，不是所有 ABI/SoC 的保证。
-- 当前每个分块都会启动一次 Windows CLI，性能不是最终形态。
-- 当前输出是 PCM WAV，方便验证但占空间；量产资源应统一转码并重新做同步回归。
+- Windows 桌面版当前每个分块仍启动一次 CLI；Android 版直接调用 C API 并复用模型。
+- 分离过程使用 PCM WAV 方便校验，但 0.7.4 起曲库最终输出为 96 kbps AAC/M4A；旧 WAV 曲库需显式迁移，不能在升级时自动删除。
 - Bilibili CDN 地址有时效，Cookie 会过期，部分内容还受区域、会员和版权限制。
 - 当前适配器会保留 `.part` 并用 HTTP Range 尝试续传；完整资产已记录哈希/长度/格式，但仍缺
   全量校验扫描、磁盘配额和下载退避策略。
 - 当前已有真实搜索/导入、SQLite、视频 + 双音轨 Web 播放和三源歌词；逐字歌词只在
   词源提供真实逐字标签时可用。固定单房间状态和任务断点续传已实现核心路径；历史多端兼容代码
-  不再扩展；Android 播放器和麦克风链路尚未实现。
+  不再扩展；Android WebView 播放壳已实现，Media3 原生内核和麦克风链路尚未实现。
 - 当前没有独立伴奏 ground truth，试听认可不等于客观 SDR/SIR 指标。
 
 ## 14. 安全与版权

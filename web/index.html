@@ -20,9 +20,8 @@
   <div class="ambient ambient-one" aria-hidden="true"></div>
   <div class="ambient ambient-two" aria-hidden="true"></div>
 
-  <button class="mobile-drawer-backdrop" id="mobileDrawerBackdrop" type="button" aria-label="关闭移动抽屉" aria-hidden="true" tabindex="-1"></button>
-
   <div class="app-shell" id="appShell">
+    <button class="mobile-drawer-backdrop" id="mobileDrawerBackdrop" type="button" aria-label="关闭移动抽屉" aria-hidden="true" tabindex="-1"></button>
     <aside class="side-nav" id="sideNav" aria-label="主导航">
       <button class="brand" type="button" data-view-target="home" aria-label="返回首页">
         <span class="brand-mark" aria-hidden="true">
@@ -34,49 +33,51 @@
         </span>
       </button>
 
-      <nav class="nav-list">
-        <button class="nav-item is-active" type="button" data-view-target="home" aria-current="page">
-          <span class="nav-icon icon-home" aria-hidden="true"></span>
-          <span>发现</span>
-        </button>
-        <button class="nav-item" type="button" data-view-target="search">
-          <span class="nav-icon icon-search" aria-hidden="true"></span>
-          <span>搜索</span>
-        </button>
-        <button class="nav-item" type="button" data-view-target="charts">
-          <span class="nav-icon icon-chart" aria-hidden="true"></span>
-          <span>热榜</span>
-        </button>
-        <button class="nav-item" type="button" data-view-target="artists">
-          <span class="nav-icon icon-artist" aria-hidden="true"></span>
-          <span>歌手</span>
-        </button>
-        <button class="nav-item" type="button" data-view-target="library">
-          <span class="nav-icon icon-library" aria-hidden="true"></span>
-          <span>曲库</span>
-        </button>
-      </nav>
+      <div class="side-nav-scroll">
+        <nav class="nav-list">
+          <button class="nav-item is-active" type="button" data-view-target="home" aria-current="page">
+            <span class="nav-icon icon-home" aria-hidden="true"></span>
+            <span>发现</span>
+          </button>
+          <button class="nav-item" type="button" data-view-target="search">
+            <span class="nav-icon icon-search" aria-hidden="true"></span>
+            <span>搜索</span>
+          </button>
+          <button class="nav-item" type="button" data-view-target="charts">
+            <span class="nav-icon icon-chart" aria-hidden="true"></span>
+            <span>热榜</span>
+          </button>
+          <button class="nav-item" type="button" data-view-target="artists">
+            <span class="nav-icon icon-artist" aria-hidden="true"></span>
+            <span>歌手</span>
+          </button>
+          <button class="nav-item" type="button" data-view-target="library">
+            <span class="nav-icon icon-library" aria-hidden="true"></span>
+            <span>曲库</span>
+          </button>
+        </nav>
 
-      <div class="nav-spacer"></div>
+        <div class="nav-spacer"></div>
 
-      <nav class="nav-list nav-list-secondary" aria-label="管理导航">
-        <button class="nav-item" type="button" data-view-target="tasks">
-          <span class="nav-icon icon-tasks" aria-hidden="true"></span>
-          <span>任务</span>
-          <span class="nav-badge" id="taskBadge">2</span>
-        </button>
-        <button class="nav-item" type="button" data-view-target="settings">
-          <span class="nav-icon icon-settings" aria-hidden="true"></span>
-          <span>设置</span>
-        </button>
-      </nav>
+        <nav class="nav-list nav-list-secondary" aria-label="管理导航">
+          <button class="nav-item" type="button" data-view-target="tasks">
+            <span class="nav-icon icon-tasks" aria-hidden="true"></span>
+            <span>任务</span>
+            <span class="nav-badge" id="taskBadge">2</span>
+          </button>
+          <button class="nav-item" type="button" data-view-target="settings">
+            <span class="nav-icon icon-settings" aria-hidden="true"></span>
+            <span>设置</span>
+          </button>
+        </nav>
 
-      <div class="device-status" title="本机引擎状态">
-        <span class="status-dot"></span>
-        <span>
-          <strong>本机在线</strong>
-          <small>低配模式</small>
-        </span>
+        <div class="device-status" title="本机引擎状态">
+          <span class="status-dot"></span>
+          <span>
+            <strong>本机在线</strong>
+            <small>低配模式</small>
+          </span>
+        </div>
       </div>
     </aside>
 
@@ -441,19 +442,28 @@
 
               <section class="settings-panel" data-setting-panel="storage">
                 <div class="settings-section-heading">
-                  <div><span class="section-kicker">存储与性能</span><h2>为 2–4 GB 内存设备优化</h2></div>
-                  <span class="quality-chip">低配模式</span>
+                  <div><span class="section-kicker">曲库位置</span><h2>外置硬盘与数据保留</h2></div>
+                  <button class="outline-button small" id="refreshStorageButton" type="button">刷新设备</button>
                 </div>
-                <div class="performance-grid">
-                  <div><span>峰值内存预算</span><strong>≤ 512 MB</strong><small>当前实测约 382 MB</small></div>
-                  <div><span>模型线程</span><strong>4</strong><small>不超过 CPU 核心数</small></div>
-                  <div><span>分块策略</span><strong>11s / 2s</strong><small>分块 / 重叠</small></div>
+                <div class="storage-device-summary" id="storageDeviceSummary">
+                  <div>
+                    <span>当前曲库</span>
+                    <strong>正在读取存储设备…</strong>
+                    <small>外置硬盘会按 UUID 记忆，不会按插入顺序猜测。</small>
+                  </div>
                 </div>
-                <div class="setting-row">
-                  <div><strong>可用空间低于 8 GB 时自动清理</strong><small>先删除失败任务和中间 PCM，不动已收藏歌曲</small></div>
-                  <button class="switch is-on" type="button" role="switch" aria-checked="true"><span></span></button>
+                <div class="storage-volume-list" id="storageVolumeList" aria-live="polite">
+                  <div class="storage-volume-empty">正在读取可用存储设备…</div>
                 </div>
-                <button class="danger-button" type="button">清理 3.2 GB 临时文件</button>
+                <div class="notice-box storage-retention-note" id="storageRetentionNote">
+                  <strong>卸载时的数据选择</strong>
+                  <p>Android 10 及以上卸载本应用时，系统会询问是否保留应用数据。选择保留后，重新安装可从硬盘清单恢复歌曲；不同品牌系统的实际提示以设备为准。</p>
+                </div>
+                <div class="performance-grid compact">
+                  <div><span>内置临时曲库</span><strong>≤ 2 GB</strong><small>没有外置硬盘时仍可使用，但会保留 1 GB 安全余量</small></div>
+                  <div><span>曲库索引</span><strong>内部 SQLite</strong><small>每块硬盘独立索引，歌曲媒体不占机顶盒内部空间</small></div>
+                  <div><span>便携歌曲包</span><strong>6 项内容</strong><small>MV、原唱、伴奏、歌词、封面和自恢复清单</small></div>
+                </div>
               </section>
 
               <section class="settings-panel" data-setting-panel="room">
@@ -588,12 +598,13 @@
       <h2 id="joinDialogTitle">扫一扫，一起点歌</h2>
       <p>手机和电视连到同一个 Wi‑Fi，无需安装 APP。</p>
     </div>
-    <div class="qr-shell" aria-label="房间二维码">
-      <img class="join-qr-image" src="/api/join-qr.png" width="156" height="156" alt="扫描后打开声屿 KTV 星海 03 房间">
+    <div class="qr-shell join-qr-shell is-unavailable" aria-label="手机点歌二维码">
+      <img class="join-qr-image" width="156" height="156" alt="扫描后打开声屿 KTV 手机点歌页面" hidden>
+      <span class="join-qr-unavailable" aria-hidden="true">等待<br>局域网</span>
     </div>
     <strong class="qr-caption">声屿 KTV · 星海 03</strong>
-    <div class="join-url"><span>局域网地址</span><strong>ktv.local/room/03</strong><button type="button" id="copyJoinUrl">复制</button></div>
-    <small class="join-hint"><i></i> 当前已有 4 台设备在线</small>
+    <div class="join-url"><span>局域网地址</span><strong>正在检测机顶盒局域网地址…</strong><button type="button" id="copyJoinUrl" disabled>复制</button></div>
+    <small class="join-hint"><i></i> 正在读取当前网络…</small>
   </dialog>
 
   <dialog class="bilibili-login-dialog" id="bilibiliLoginDialog" aria-labelledby="bilibiliLoginDialogTitle">

@@ -19,7 +19,7 @@
 ```text
 .private/bilibili-login.json
 .private/bilibili-login.cookies.txt
-.private/bilibili-login-qr.png
+.private/bilibili-login-qr.svg
 ```
 
 长期账号 Cookie 只有 `.private/bilibili.cookies.txt`；它仍被 `.gitignore` 排除，禁止共享。
@@ -33,7 +33,7 @@
 |---|---|---|
 | `GET` | `/api/bilibili/login/status` | 校验本地 Cookie，返回非敏感账号状态和是否有待确认二维码。 |
 | `POST` | `/api/bilibili/login/start` | 生成新的二维码，旧的待确认二维码被覆盖。 |
-| `GET` | `/api/bilibili/login/qr.png` | 返回当前二维码 PNG；仅 host 可读，且 `Cache-Control: no-store`。 |
+| `GET` | `/api/bilibili/login/qr.svg` | 返回当前二维码 SVG；仅 host 可读，且 `Cache-Control: no-store`。 |
 | `POST` | `/api/bilibili/login/poll` | 仅轮询一次，返回等待、已扫码、成功或过期状态。 |
 | `POST` | `/api/bilibili/login/cancel` | 立即删除本次临时二维码状态，不删除长期账号 Cookie。 |
 
@@ -70,4 +70,3 @@
 - `python -m unittest discover -s tests -v`：覆盖等待、成功、过期时的二维码状态与临时文件清理，以及服务
   启动后新 Cookie 被导入器识别；
 - 本机浏览器验证：二维码生成、等待状态、取消清理、登录状态展示、1080P/720P/480P 选择器和控制台无错误。
-

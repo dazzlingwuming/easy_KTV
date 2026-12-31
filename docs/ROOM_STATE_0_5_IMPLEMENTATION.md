@@ -38,7 +38,7 @@
 | `GET` | `/api/v1/rooms/{room_id}/snapshot` | room session | 返回歌曲、任务、队列、播放器、`revision` 和 `eventId`。 |
 | `GET` | `/api/v1/rooms/{room_id}/events?after={event_id}` | room session | WebSocket Upgrade；返回已持久化事件。 |
 | `GET` | `/api/room` | host | 返回当前可扫码的短期 join URL。 |
-| `GET` | `/api/join-qr.png` | host | 返回当前 join URL 对应二维码。 |
+| `GET` | `/api/join-qr.svg` | host | 返回当前 join URL 对应二维码。 |
 
 ### 队列与播放器
 

@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Easy KTV</string>
+    <string name="starting">正在启动本机 KTV…</string>
+    <string name="runtime_channel">KTV 本机服务</string>
+    <string name="runtime_notification">曲库、下载与音频处理正在本机运行</string>
+    <string name="runtime_error">KTV 启动失败</string>
+    <string name="exit_confirmation_title">确认退出 Easy KTV？</string>
+    <string name="exit_confirmation_message">退出后将停止播放以及正在进行的下载和音频处理任务。</string>
+    <string name="exit_confirmation_stay">继续使用</string>
+    <string name="exit_confirmation_exit">退出应用</string>
+</resources>

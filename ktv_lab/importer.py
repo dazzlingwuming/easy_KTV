@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import threading
 import time
 import uuid
@@ -11,7 +12,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .audio import inspect_pcm_wav
+from .audio import (
+    FINAL_AUDIO_BITRATE_KBPS,
+    FINAL_AUDIO_CHANNELS,
+    FINAL_AUDIO_CODEC,
+    FINAL_AUDIO_CONTAINER,
+    FINAL_AUDIO_SAMPLE_RATE,
+    encode_pcm_wav_to_aac_m4a,
+    inspect_pcm_wav,
+)
 from .bilibili import (
     BilibiliError,
     choose_audio,
@@ -22,10 +31,16 @@ from .bilibili import (
     resolve_video,
 )
 from .catalog import LibraryStore
+from .library_portability import (
+    PORTABLE_FORMAT_VERSION,
+    ensure_portable_cover,
+)
 from .separation import default_assets_root, separate_media
 
 
-PIPELINE_VERSION = "spleeter-2stems-fp16-chunked-v1"
+PIPELINE_VERSION = "spleeter-2stems-fp16-chunked-aac-v2"
+INTERNAL_LIBRARY_LIMIT_BYTES = 2 * 1024**3
+INTERNAL_FREE_RESERVE_BYTES = 1024**3
 
 
 class ImportCancelled(RuntimeError):
@@ -94,10 +109,13 @@ class ImportManager:
         cookie_file: Path | None = None,
         assets_root: Path | None = None,
         resume_pending: bool = True,
+        allow_unavailable: bool = False,
     ) -> None:
         self.store = store
         self.media_root = media_root.resolve()
-        self.media_root.mkdir(parents=True, exist_ok=True)
+        self.allow_unavailable = allow_unavailable
+        if self.media_root.exists() or not allow_unavailable:
+            self.media_root.mkdir(parents=True, exist_ok=True)
         # Keep the configured *path* even before the user has logged in.  A
         # personal KTV server can stay open while its owner completes a QR
         # login in the settings page; each new job snapshots whether that path
@@ -117,6 +135,68 @@ class ImportManager:
         self._futures: dict[str, Future[Any]] = {}
         if resume_pending:
             self._resume_pending_jobs()
+
+    @staticmethod
+    def _storage_state() -> dict[str, Any]:
+        configured = os.environ.get("KTV_STORAGE_STATE_FILE", "").strip()
+        if not configured:
+            return {}
+        try:
+            payload = json.loads(Path(configured).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    @staticmethod
+    def _directory_bytes(root: Path) -> int:
+        total = 0
+        if not root.is_dir():
+            return 0
+        for directory, _, filenames in os.walk(root):
+            for filename in filenames:
+                try:
+                    total += (Path(directory) / filename).stat().st_size
+                except OSError:
+                    continue
+        return total
+
+    def _ensure_media_root(self) -> None:
+        state = self._storage_state()
+        if str(state.get("mode") or "") == "offline" or state.get("mounted") is False:
+            raise RuntimeError("已选择的曲库硬盘未连接；不会自动改用内置存储")
+        try:
+            self.media_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RuntimeError("曲库硬盘未连接或当前不可写") from exc
+        if not self.media_root.is_dir() or not os.access(self.media_root, os.W_OK):
+            raise RuntimeError("曲库硬盘未连接或当前不可写")
+        if str(state.get("mode") or "") == "internal-temporary":
+            library_bytes = self._directory_bytes(self.media_root)
+            free_bytes = shutil.disk_usage(self.media_root).free
+            if library_bytes >= INTERNAL_LIBRARY_LIMIT_BYTES:
+                raise RuntimeError(
+                    "内置临时曲库已达到 2 GB 上限；请连接外置硬盘后再导入"
+                )
+            if free_bytes < INTERNAL_FREE_RESERVE_BYTES:
+                raise RuntimeError(
+                    "内置存储不足 1 GB 安全余量；请连接外置硬盘后再导入"
+                )
+
+    def _ensure_estimated_capacity(self, required_bytes: int) -> None:
+        state = self._storage_state()
+        if str(state.get("mode") or "") != "internal-temporary":
+            return
+        library_bytes = self._directory_bytes(self.media_root)
+        free_bytes = shutil.disk_usage(self.media_root).free
+        if library_bytes + required_bytes > INTERNAL_LIBRARY_LIMIT_BYTES:
+            raise RuntimeError(
+                "这首歌的下载与处理空间会超过内置临时曲库 2 GB 上限；"
+                "请先选择外置硬盘"
+            )
+        if free_bytes - required_bytes < INTERNAL_FREE_RESERVE_BYTES:
+            raise RuntimeError(
+                "内置存储无法在处理后保留 1 GB 安全余量；请先选择外置硬盘"
+            )
 
     def _cookie_file_for_job(self) -> Path | None:
         """Return a Cookie path only when it exists at job start."""
@@ -203,6 +283,7 @@ class ImportManager:
         self,
         options: ImportOptions,
     ) -> dict[str, Any]:
+        self._ensure_media_root()
         bvid = self._validate_options(options)
         song_id = self.song_id_for(bvid, options.page)
         with self._lock:
@@ -266,6 +347,7 @@ class ImportManager:
             }
 
     def retry(self, job_id: str) -> dict[str, Any]:
+        self._ensure_media_root()
         existing_job = self.store.get_job(job_id)
         if existing_job is None:
             raise KeyError(f"任务不存在：{job_id}")
@@ -411,11 +493,12 @@ class ImportManager:
         kind: str,
         path: Path,
         song_id: str,
+        duration_seconds: float | None = None,
     ) -> dict[str, Any]:
         if not path.is_file() or path.stat().st_size <= 0:
             raise RuntimeError(f"构建资产缺失或为空：{path.name}")
         format_info: dict[str, Any] = {}
-        duration: float | None = None
+        duration = duration_seconds
         if path.suffix.casefold() == ".wav":
             wav = inspect_pcm_wav(path)
             if wav.frames <= 0:
@@ -428,6 +511,17 @@ class ImportManager:
                 "sampleWidthBytes": wav.sample_width,
                 "frames": wav.frames,
             }
+        elif (
+            path.suffix.casefold() == ".m4a"
+            and kind in {"original", "accompaniment", "vocals"}
+        ):
+            format_info = {
+                "container": FINAL_AUDIO_CONTAINER,
+                "codec": FINAL_AUDIO_CODEC,
+                "bitrateKbps": FINAL_AUDIO_BITRATE_KBPS,
+                "sampleRate": FINAL_AUDIO_SAMPLE_RATE,
+                "channels": FINAL_AUDIO_CHANNELS,
+            }
         return {
             "id": f"asset-{uuid.uuid4().hex}",
             "kind": kind,
@@ -439,6 +533,79 @@ class ImportManager:
             "_buildId": build_id,
         }
 
+    def _compact_separated_tracks(
+        self,
+        *,
+        job_id: str,
+        tracks: dict[str, Path],
+        checkpoint: dict[str, Any],
+    ) -> tuple[dict[str, Path], dict[str, float]]:
+        """Turn temporary separator WAVs into final AAC/M4A tracks.
+
+        Every M4A is fully encoded and verified before a single temporary WAV
+        is removed.  This method only operates inside the unpublished staging
+        directory, so a failed import never changes a currently playable song.
+        """
+        compacted: dict[str, Path] = {}
+        durations: dict[str, float] = {}
+        staging_root = (self.media_root / ".staging").resolve()
+        for source in tracks.values():
+            try:
+                source.resolve().relative_to(staging_root)
+            except ValueError as exc:
+                raise ValueError("仅允许压缩未发布的 staging 音轨") from exc
+            # A cancelled or failed attempt may leave a compacted output in
+            # its reusable staging directory.  It is never a published asset,
+            # and a fresh WAV exists beside it, so clearing it prevents a
+            # retry from being blocked by the no-overwrite encoder contract.
+            source.with_suffix(".m4a").unlink(missing_ok=True)
+        total = len(tracks)
+        try:
+            for index, (kind, source) in enumerate(tracks.items(), start=1):
+                self._check_cancel(job_id)
+                destination = source.with_suffix(".m4a")
+                last_reported_percent = -1
+
+                def encoding_progress(percent: int) -> None:
+                    nonlocal last_reported_percent
+                    bounded = max(0, min(100, int(percent)))
+                    if bounded == last_reported_percent:
+                        return
+                    last_reported_percent = bounded
+                    completed_tracks = (index - 1) + bounded / 100
+                    overall = 85 + round(
+                        completed_tracks / max(total, 1) * 4
+                    )
+                    self._update_job(
+                        job_id,
+                        phase="encoding",
+                        stage=(
+                            f"压缩最终 AAC 音轨 {index}/{total}"
+                            f" · {bounded}%"
+                            f"（{FINAL_AUDIO_BITRATE_KBPS} kbps）"
+                        ),
+                        progress=overall,
+                        eta="正在快速编码并写入 M4A 容器",
+                        checkpoint=checkpoint,
+                    )
+
+                info = encode_pcm_wav_to_aac_m4a(
+                    source,
+                    destination,
+                    progress_callback=encoding_progress,
+                )
+                compacted[kind] = destination
+                durations[kind] = round(info.duration_seconds, 6)
+        except BaseException:
+            for destination in compacted.values():
+                destination.unlink(missing_ok=True)
+            raise
+
+        self._check_cancel(job_id)
+        for source in tracks.values():
+            source.unlink()
+        return compacted, durations
+
     def _write_build_manifest(
         self,
         *,
@@ -446,6 +613,9 @@ class ImportManager:
         build_id: str,
         source_version_id: str,
         assets: list[dict[str, Any]],
+        media_files: dict[str, Path],
+        song: dict[str, Any],
+        cover_path: Path,
     ) -> Path:
         manifest_path = staging_dir / "manifest.json"
         payload: dict[str, Any] = {}
@@ -456,16 +626,84 @@ class ImportManager:
                     payload = raw
             except (OSError, json.JSONDecodeError):
                 payload = {}
-        payload["format_version"] = max(
-            int(payload.get("format_version") or 1),
-            2,
-        )
+        payload["format_version"] = PORTABLE_FORMAT_VERSION
         payload["build"] = {
             "id": build_id,
             "source_version_id": source_version_id,
             "pipeline_version": PIPELINE_VERSION,
             "published_by": "ktv_lab.importer",
         }
+        source = payload.get("source")
+        if isinstance(source, dict):
+            source = dict(source)
+            source.pop("cached_audio", None)
+            source.pop("cached_video", None)
+            payload["source"] = source
+        payload["song"] = {
+            "id": str(song["id"]),
+            "bvid": str(song.get("bvid") or ""),
+            "cid": int(song.get("cid") or 0),
+            "page": int(song.get("page") or 1),
+            "title": str(song.get("title") or song["id"]),
+            "artist": str(song.get("artist") or ""),
+            "sourceOwner": str(song.get("sourceOwner") or ""),
+            "durationSeconds": float(song.get("durationSeconds") or 0),
+            "quality": str(song.get("quality") or ""),
+            "status": str(song.get("status") or "ready"),
+            "coverFile": cover_path.name,
+            "remoteCoverUrl": str(song.get("remoteCoverUrl") or ""),
+        }
+        final_tracks = {
+            kind: path
+            for kind, path in media_files.items()
+            if kind in {"video", "original", "accompaniment"}
+        }
+        payload["tracks"] = {
+            kind: path.name for kind, path in final_tracks.items()
+        }
+        playback: dict[str, Any] = {
+            "switching": "seek both tracks to the same media timestamp",
+        }
+        if video := final_tracks.get("video"):
+            playback["video"] = video.name
+        if original := final_tracks.get("original"):
+            playback["original_mode"] = original.name
+        if accompaniment := final_tracks.get("accompaniment"):
+            playback["accompaniment_mode"] = accompaniment.name
+        payload["playback"] = playback
+        sidecars = payload.get("sidecars")
+        sidecars = dict(sidecars) if isinstance(sidecars, dict) else {}
+        sidecars["cover"] = cover_path.name
+        # The fixed sidecar path may be created later when the owner chooses
+        # lyrics.  At that point the manifest and its catalog hash are updated
+        # atomically with the new sidecar asset.
+        sidecars["lyrics"] = "lyrics.json"
+        payload["sidecars"] = sidecars
+        payload["storage"] = {
+            "profile": "portable-space-saving-aac",
+            "container": FINAL_AUDIO_CONTAINER,
+            "codec": FINAL_AUDIO_CODEC,
+            "bitrate_kbps": FINAL_AUDIO_BITRATE_KBPS,
+            "wav_retained": False,
+            "source_audio_retained": False,
+            "vocals_retained": False,
+        }
+        existing_notes = payload.get("notes")
+        notes = (
+            [str(note) for note in existing_notes]
+            if isinstance(existing_notes, list)
+            else []
+        )
+        notes = [
+            note
+            for note in notes
+            if "三条 WAV" not in note and "人声补零" not in note
+        ]
+        notes.append(
+            "WAV 仅用于分离过程；曲库只发布原唱和伴奏两条 "
+            f"{FINAL_AUDIO_BITRATE_KBPS} kbps AAC/M4A 音轨。"
+        )
+        payload["notes"] = list(dict.fromkeys(notes))
         payload["assets"] = [
             {
                 key: value
@@ -536,6 +774,7 @@ class ImportManager:
             staging_dir.relative_to(self.media_root)
         ).replace("\\", "/")
         try:
+            self._ensure_media_root()
             self._check_cancel(job_id)
             self._update_job(
                 job_id,
@@ -563,6 +802,21 @@ class ImportManager:
                 )
                 if options.with_video
                 else None
+            )
+            estimated_download = resource.duration * (
+                audio.bandwidth + (video.bandwidth if video is not None else 0)
+            ) / 8
+            estimated_processing = 0.0
+            if options.prepare_stems:
+                # Original, accompaniment and vocals exist together only in
+                # staging.  The final package keeps two AAC tracks, but the
+                # peak-space check must include all temporary PCM bytes.
+                estimated_processing = (
+                    resource.duration * 44_100 * 2 * 2 * 3
+                    + resource.duration * FINAL_AUDIO_BITRATE_KBPS * 1_000 / 8 * 2
+                )
+            self._ensure_estimated_capacity(
+                round((estimated_download + estimated_processing + 8 * 1024**2) * 1.1)
             )
             title = options.title_hint.strip() or resource.title
             artist = options.artist_hint.strip() or resource.owner
@@ -627,27 +881,32 @@ class ImportManager:
                 eta="准备下载媒体",
                 checkpoint=checkpoint_values,
             )
-            self.store.upsert_song(
-                {
-                    "id": song_id,
-                    "bvid": resource.bvid,
-                    "cid": resource.cid,
-                    "page": resource.page,
-                    "title": title,
-                    "artist": artist,
-                    "sourceOwner": resource.owner,
-                    "durationSeconds": resource.duration,
-                    "coverUrl": resource.cover_url,
-                    "status": "processing",
-                    "quality": " · ".join(quality_parts),
-                    "metadata": {
-                        "hasEmbeddedLyrics": (
-                            options.has_embedded_lyrics
-                        ),
-                    },
-                }
-            )
+            song_metadata: dict[str, Any] = {
+                "id": song_id,
+                "bvid": resource.bvid,
+                "cid": resource.cid,
+                "page": resource.page,
+                "title": title,
+                "artist": artist,
+                "sourceOwner": resource.owner,
+                "durationSeconds": resource.duration,
+                "coverUrl": resource.cover_url,
+                "remoteCoverUrl": resource.cover_url,
+                "status": "processing",
+                "quality": " · ".join(quality_parts),
+                "metadata": {
+                    "hasEmbeddedLyrics": options.has_embedded_lyrics,
+                },
+            }
+            self.store.upsert_song(song_metadata)
             staging_dir.mkdir(parents=True, exist_ok=True)
+            cover_path = ensure_portable_cover(
+                staging_dir,
+                source_url=resource.cover_url,
+                title=title,
+                artist=artist,
+                cookie_file=cookie_file,
+            )
 
             audio_path = staging_dir / (
                 f"source_audio_{audio.id}"
@@ -693,6 +952,7 @@ class ImportManager:
                 self._check_cancel(job_id)
 
             media_files: dict[str, Path] = {}
+            media_durations: dict[str, float] = {}
             if video_path is not None:
                 media_files["video"] = video_path
 
@@ -730,13 +990,34 @@ class ImportManager:
                     progress_callback=separation_progress,
                 )
                 self._check_cancel(job_id)
-                media_files.update(
-                    {
-                        "original": separated.original,
-                        "accompaniment": separated.accompaniment,
-                        "vocals": separated.vocals,
-                    }
+                self._update_job(
+                    job_id,
+                    phase="encoding",
+                    stage=(
+                        "将临时 WAV 压缩为最终 AAC/M4A "
+                        f"（{FINAL_AUDIO_BITRATE_KBPS} kbps）"
+                    ),
+                    progress=85,
+                    eta="正在降低曲库占用空间",
+                    checkpoint=checkpoint_values,
                 )
+                compacted_tracks, media_durations = (
+                    self._compact_separated_tracks(
+                        job_id=job_id,
+                        tracks={
+                            "original": separated.original,
+                            "accompaniment": separated.accompaniment,
+                        },
+                        checkpoint=checkpoint_values,
+                    )
+                )
+                # The isolated-vocals stem and downloaded DASH source are
+                # processing inputs, not playback assets.  Removing them only
+                # after both final M4A files validated keeps retries safe and
+                # prevents the audio package from dwarfing the MV.
+                separated.vocals.unlink()
+                audio_path.unlink()
+                media_files.update(compacted_tracks)
                 song_status = "ready"
             else:
                 media_files["original"] = audio_path
@@ -751,20 +1032,14 @@ class ImportManager:
             )
             self._check_cancel(job_id)
             asset_files = dict(media_files)
-            if not any(
-                path.resolve() == audio_path.resolve()
-                for path in asset_files.values()
-            ):
-                # The downloaded DASH audio remains in the published package
-                # as a recovery/debug input.  Track it like every other
-                # published byte even though the player normally uses WAV.
-                asset_files["sourceAudio"] = audio_path
+            asset_files["cover"] = cover_path
             assets = [
                 self._asset_record(
                     build_id=build_id,
                     kind=kind,
                     path=path,
                     song_id=song_id,
+                    duration_seconds=media_durations.get(kind),
                 )
                 for kind, path in asset_files.items()
             ]
@@ -773,6 +1048,12 @@ class ImportManager:
                 build_id=build_id,
                 source_version_id=source_version_id,
                 assets=assets,
+                media_files=media_files,
+                song={
+                    **song_metadata,
+                    "status": song_status,
+                },
+                cover_path=cover_path,
             )
             assets.append(
                 self._asset_record(
@@ -815,7 +1096,7 @@ class ImportManager:
                     "artist": artist,
                     "sourceOwner": resource.owner,
                     "durationSeconds": resource.duration,
-                    "coverUrl": resource.cover_url,
+                    "coverUrl": self._media_url(song_id, cover_path.name),
                     "status": song_status,
                     "quality": " · ".join(quality_parts),
                     "media": media,

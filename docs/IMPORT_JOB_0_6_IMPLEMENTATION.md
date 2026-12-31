@@ -27,7 +27,7 @@ SQLite schema v2 新增以下表：
 | `job_attempts` | 每次执行的状态、阶段、进度、错误与开始/结束时间。 |
 | `source_versions` | BVID、CID、分 P、音视频表示等可追溯来源。 |
 | `media_builds` | 一次流水线/模型版本对应的构建记录与发布状态。 |
-| `media_assets` | 每个发布资产的相对路径、字节数、SHA-256、WAV 格式和时长。 |
+| `media_assets` | 每个发布资产的相对路径、字节数、SHA-256、实际媒体格式和时长。 |
 
 旧版任务没有完整的来源和选项，启动时会被明确标为失败，而不会假装可以恢复。只有有
 `job_details` 的 v2 任务会进入恢复流程。这避免使用不完整的旧记录误下载或误发布资源。
@@ -37,7 +37,7 @@ SQLite schema v2 新增以下表：
 任务的可诊断阶段为：
 
 ```text
-resolving → downloading → decoding → separating → validating → publishing → ready
+resolving → downloading → decoding → separating → encoding → validating → publishing → ready
 ```
 
 - 新任务将来源、选项和 staging 路径写入 checkpoint 后再排队。
@@ -58,10 +58,15 @@ resolving → downloading → decoding → separating → validating → publish
 忽略 Range 并返回完整 `200`，下载器会安全地从头重写，避免把完整内容附在旧片段后。下载完成后才
 以原子替换去掉 `.part` 后缀。
 
-每次构建在 `library/.staging/<job-id>/` 里输出媒体与 `manifest.json`。发布前会检查 WAV 的采样率、
-声道、位深、帧数/时长，并记录各资产的 SHA-256 与字节数。通过校验后，目录移动到
+每次构建在 `library/.staging/<job-id>/` 里输出媒体与 `manifest.json`。分离阶段会检查临时 WAV 的采样率、
+声道、位深、帧数/时长；随后把原唱和伴奏两条播放音轨编码为 96 kbps AAC/M4A 并完整解码校验。
+两条都成功后才移除 staging 中的 WAV、vocals 和重复源音频，并记录各发布资产的 SHA-256、字节数、
+格式和时长。通过校验后，目录移动到
 `library/<song-id>/`，再把歌曲标记为 ready；已有的未完成旧目录会先移动到
 `library/.superseded/`，而不是静默覆盖。
+
+现有 WAV 曲库不在服务升级时自动修改；需通过 `compact-library-audio` 先预览，再显式使用 `--apply`
+迁移。详细顺序见 [SPACE_SAVING_AUDIO_0_7_4_IMPLEMENTATION.md](SPACE_SAVING_AUDIO_0_7_4_IMPLEMENTATION.md)。
 
 这套顺序的目标是：失败和中断不能把半成品暴露为 ready。极端的进程/磁盘故障仍可能留下可诊断的
 staging 或已发布但尚未登记完成的目录；下次重试会保留旧目录并重新构建，而不会把它误标为可播放。

@@ -1,0 +1,11 @@
+<resources>
+    <style name="Theme.EasyKtv" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowBackground">@color/ktv_background</item>
+        <item name="android:colorAccent">@color/ktv_accent</item>
+        <item name="android:navigationBarColor">@color/ktv_background</item>
+        <item name="android:statusBarColor">@color/ktv_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

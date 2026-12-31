@@ -763,12 +763,13 @@ def _qq_candidates(
     query: str,
     hints: _ScoringHints,
 ) -> list[LyricCandidate]:
-    search_url = f"{QQ_SEARCH_API}?{urllib.parse.urlencode({
+    search_params = {
         'p': 1,
         'n': 20,
         'format': 'json',
         'w': query,
-    })}"
+    }
+    search_url = f"{QQ_SEARCH_API}?{urllib.parse.urlencode(search_params)}"
     payload = _request_json(search_url, referer="https://y.qq.com/")
     items = (
         (payload.get("data") or {}).get("song") or {}
@@ -799,14 +800,15 @@ def _qq_candidates(
     candidates: list[LyricCandidate] = []
     for score, _, item, duration in scored[:4]:
         song_mid = item.get("mid") or item.get("songmid")
-        lyric_url = f"{QQ_LYRIC_API}?{urllib.parse.urlencode({
+        lyric_params = {
             'songmid': song_mid,
             'g_tk': 5381,
             'format': 'json',
             'inCharset': 'utf8',
             'outCharset': 'utf-8',
             'nobase64': 1,
-        })}"
+        }
+        lyric_url = f"{QQ_LYRIC_API}?{urllib.parse.urlencode(lyric_params)}"
         try:
             lyric_payload = _request_json(
                 lyric_url,
@@ -871,12 +873,13 @@ def _netease_candidates(
     query: str,
     hints: _ScoringHints,
 ) -> list[LyricCandidate]:
-    search_url = f"{NETEASE_SEARCH_API}?{urllib.parse.urlencode({
+    search_params = {
         's': query,
         'type': 1,
         'offset': 0,
         'limit': 20,
-    })}"
+    }
+    search_url = f"{NETEASE_SEARCH_API}?{urllib.parse.urlencode(search_params)}"
     payload = _request_json(
         search_url,
         referer="https://music.163.com/",
@@ -901,12 +904,13 @@ def _netease_candidates(
     scored.sort(key=lambda entry: entry[0], reverse=True)
     candidates: list[LyricCandidate] = []
     for score, item, duration in scored[:4]:
-        lyric_url = f"{NETEASE_LYRIC_API}?{urllib.parse.urlencode({
+        lyric_params = {
             'id': item['id'],
             'lv': -1,
             'kv': -1,
             'tv': -1,
-        })}"
+        }
+        lyric_url = f"{NETEASE_LYRIC_API}?{urllib.parse.urlencode(lyric_params)}"
         try:
             lyric_payload = _request_json(
                 lyric_url,

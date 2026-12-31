@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import array
 import io
+import json
+import os
 import tempfile
 import unittest
 import wave
@@ -19,11 +21,17 @@ from ktv_lab.bilibili import (
     extract_bvid,
 )
 from ktv_lab.auth import has_pending_qr_login, poll_qr_login_once, start_qr_login
+from ktv_lab.audio import (
+    FINAL_AUDIO_BITRATE_KBPS,
+    encode_pcm_wav_to_aac_m4a,
+)
+from ktv_lab.android_entry import _normalize_join_host
 from ktv_lab.catalog import (
     LibraryStore,
     RoomPermissionError,
     RoomRevisionConflict,
 )
+from ktv_lab.compaction import LibraryAudioCompactor
 from ktv_lab.lyrics import (
     LyricCandidate,
     _dedupe_candidates,
@@ -32,6 +40,11 @@ from ktv_lab.lyrics import (
     zego_word_payload_to_krc,
 )
 from ktv_lab.importer import ImportManager
+from ktv_lab.library_portability import (
+    migrate_portable_library,
+    reindex_portable_library,
+    write_lyrics_sidecar,
+)
 from ktv_lab.separation import (
     _StemWriter,
     _blend,
@@ -185,7 +198,7 @@ class BilibiliTests(unittest.TestCase):
             root = Path(temporary)
             pending = root / "pending.json"
             pending_cookie = root / "pending.cookies.txt"
-            qr_file = root / "login.png"
+            qr_file = root / "login.svg"
             pending.write_text('{"qrcode_key":"private-key"}', encoding="utf-8")
             pending_cookie.write_text("temporary", encoding="utf-8")
             qr_file.write_bytes(b"qr")
@@ -212,7 +225,7 @@ class BilibiliTests(unittest.TestCase):
             root = Path(temporary)
             pending = root / "pending.json"
             pending_cookie = root / "pending.cookies.txt"
-            qr_file = root / "login.png"
+            qr_file = root / "login.svg"
             pending.write_text('{"qrcode_key":"old-private-key"}', encoding="utf-8")
             pending_cookie.write_text("old temporary cookie", encoding="utf-8")
             qr_file.write_bytes(b"old qr")
@@ -234,6 +247,7 @@ class BilibiliTests(unittest.TestCase):
             self.assertTrue(has_pending_qr_login(pending))
             self.assertNotIn("old-private-key", pending.read_text(encoding="utf-8"))
             self.assertTrue(qr_file.is_file())
+            self.assertIn(b"<svg", qr_file.read_bytes())
 
     def test_qr_login_expiry_discards_every_transient_credential(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -300,6 +314,423 @@ class BilibiliTests(unittest.TestCase):
             self.assertFalse(pending.exists())
             self.assertFalse(pending_cookie.exists())
             self.assertFalse(qr_file.exists())
+
+
+class AudioCompressionTests(unittest.TestCase):
+    @staticmethod
+    def _write_pcm_wav(path: Path, *, seconds: float = 0.5) -> None:
+        frames = round(44_100 * seconds)
+        samples = array.array("h", [0, 1_200, -1_200, 0] * (frames // 2))
+        with wave.open(str(path), "wb") as output:
+            output.setnchannels(2)
+            output.setsampwidth(2)
+            output.setframerate(44_100)
+            output.writeframes(samples.tobytes())
+
+    def test_pcm_wav_is_encoded_to_smaller_playable_m4a(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "stem.wav"
+            destination = root / "stem.m4a"
+            progress: list[int] = []
+            self._write_pcm_wav(source)
+
+            info = encode_pcm_wav_to_aac_m4a(
+                source,
+                destination,
+                progress_callback=progress.append,
+            )
+
+            self.assertTrue(source.is_file())
+            self.assertTrue(destination.is_file())
+            self.assertGreater(destination.stat().st_size, 0)
+            self.assertLess(destination.stat().st_size, source.stat().st_size)
+            self.assertAlmostEqual(info.duration_seconds, 0.5, places=3)
+            self.assertEqual(progress, [0, 100])
+
+    def test_library_migration_updates_manifest_and_player_media(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            library = Path(temporary) / "library"
+            song_id = "bili-space-saving-p1"
+            song_directory = library / song_id
+            song_directory.mkdir(parents=True)
+            source_names = {
+                "original": "00_original.wav",
+                "accompaniment": "01_accompaniment.wav",
+                "vocals": "02_vocals.wav",
+            }
+            for filename in source_names.values():
+                self._write_pcm_wav(song_directory / filename)
+            (song_directory / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "format_version": 1,
+                        "tracks": dict(source_names),
+                        "playback": {
+                            "original_mode": source_names["original"],
+                            "accompaniment_mode": source_names["accompaniment"],
+                        },
+                        "notes": ["三条 WAV 的采样率完全一致。"],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            store = LibraryStore(library / "ktv.sqlite3")
+            store.upsert_song(
+                {
+                    "id": song_id,
+                    "bvid": "BV1space",
+                    "cid": 1,
+                    "title": "空间测试",
+                    "status": "ready",
+                    "durationSeconds": 0.5,
+                    "media": {
+                        kind: f"/media/{song_id}/{filename}"
+                        for kind, filename in source_names.items()
+                    },
+                }
+            )
+            compactor = LibraryAudioCompactor(
+                store=store,
+                media_root=library,
+            )
+
+            plans = compactor.plan()
+            self.assertEqual(len(plans), 1)
+            self.assertTrue(plans[0].can_apply)
+            self.assertEqual(len(plans[0].tracks), 2)
+            self.assertEqual(
+                {path.name for path in plans[0].redundant_files},
+                {"02_vocals.wav"},
+            )
+            result = compactor.apply(plans[0])
+
+            self.assertEqual(
+                result.reclaimed_bytes,
+                result.removed_bytes - result.output_bytes,
+            )
+            self.assertLess(result.output_bytes, result.source_bytes)
+            for kind, filename in source_names.items():
+                self.assertFalse((song_directory / filename).exists())
+                compacted = song_directory / Path(filename).with_suffix(".m4a").name
+                self.assertEqual(compacted.is_file(), kind != "vocals")
+            stored = store.get_song(song_id)
+            assert stored is not None
+            self.assertTrue(stored["media"]["original"].endswith("00_original.m4a"))
+            self.assertTrue(
+                stored["media"]["accompaniment"].endswith("01_accompaniment.m4a")
+            )
+            manifest = json.loads(
+                (song_directory / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["tracks"]["original"], "00_original.m4a")
+            self.assertEqual(
+                manifest["playback"]["accompaniment_mode"],
+                "01_accompaniment.m4a",
+            )
+            self.assertNotIn("vocals", manifest["tracks"])
+            self.assertEqual(
+                manifest["storage"]["bitrate_kbps"],
+                FINAL_AUDIO_BITRATE_KBPS,
+            )
+
+    def test_new_import_manifest_points_to_final_m4a_stems(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = LibraryStore(root / "library" / "ktv.sqlite3")
+            manager = ImportManager(
+                store=store,
+                media_root=root / "library",
+                resume_pending=False,
+            )
+            try:
+                staging = root / "library" / ".staging" / "job-aac"
+                staging.mkdir(parents=True)
+                (staging / "manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "tracks": {
+                                "original": "00_original.wav",
+                                "accompaniment": "01_accompaniment.wav",
+                                "vocals": "02_vocals.wav",
+                            },
+                            "playback": {
+                                "original_mode": "00_original.wav",
+                                "accompaniment_mode": "01_accompaniment.wav",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                media_files = {
+                    kind: staging / filename
+                    for kind, filename in {
+                        "original": "00_original.m4a",
+                        "accompaniment": "01_accompaniment.m4a",
+                    }.items()
+                }
+                for path in media_files.values():
+                    path.write_bytes(b"m4a")
+                cover = staging / "cover.jpg"
+                cover.write_bytes(b"cover")
+
+                manifest_path = manager._write_build_manifest(
+                    staging_dir=staging,
+                    build_id="build-aac",
+                    source_version_id="source-aac",
+                    assets=[],
+                    media_files=media_files,
+                    song={
+                        "id": "bili-aac-p1",
+                        "bvid": "BV1aac",
+                        "title": "便携歌曲",
+                        "artist": "测试歌手",
+                        "status": "ready",
+                    },
+                    cover_path=cover,
+                )
+
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    manifest["tracks"]["original"],
+                    "00_original.m4a",
+                )
+                self.assertEqual(
+                    manifest["playback"]["accompaniment_mode"],
+                    "01_accompaniment.m4a",
+                )
+                self.assertFalse(manifest["storage"]["wav_retained"])
+                self.assertFalse(manifest["storage"]["vocals_retained"])
+                self.assertNotIn("vocals", manifest["tracks"])
+                self.assertEqual(manifest["song"]["title"], "便携歌曲")
+                self.assertEqual(manifest["sidecars"]["cover"], "cover.jpg")
+            finally:
+                manager.shutdown()
+
+
+class PortableLibraryTests(unittest.TestCase):
+    @staticmethod
+    def _create_song_package(root: Path, song_id: str = "bili-portable-p1") -> Path:
+        directory = root / song_id
+        directory.mkdir(parents=True)
+        files = {
+            "video": "source_video_80_avc.m4s",
+            "original": "00_original.m4a",
+            "accompaniment": "01_accompaniment.m4a",
+            "cover": "cover.jpg",
+        }
+        for kind, filename in files.items():
+            (directory / filename).write_bytes((kind * 7).encode("utf-8"))
+        (directory / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "format_version": 4,
+                    "song": {
+                        "id": song_id,
+                        "bvid": "BV1portable",
+                        "cid": 42,
+                        "page": 1,
+                        "title": "硬盘里的歌",
+                        "artist": "测试歌手",
+                        "sourceOwner": "测试来源",
+                        "durationSeconds": 123.0,
+                        "quality": "1080P · AAC",
+                        "status": "ready",
+                        "coverFile": files["cover"],
+                    },
+                    "tracks": {
+                        key: value
+                        for key, value in files.items()
+                        if key in {"video", "original", "accompaniment"}
+                    },
+                    "playback": {
+                        "video": files["video"],
+                        "original_mode": files["original"],
+                        "accompaniment_mode": files["accompaniment"],
+                    },
+                    "sidecars": {
+                        "cover": files["cover"],
+                        "lyrics": "lyrics.json",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return directory
+
+    def test_manifest_and_lyrics_rebuild_a_missing_internal_index(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            library = root / "ssd-library"
+            song_id = "bili-portable-p1"
+            self._create_song_package(library, song_id)
+            selected = {
+                "candidateId": "manual:portable",
+                "provider": "手动",
+                "title": "硬盘里的歌",
+                "artist": "测试歌手",
+                "album": "",
+                "duration": 123.0,
+                "syncType": "line",
+                "lyric": "[00:00.00]第一句\n[00:02.00]第二句",
+                "translatedLyric": "",
+                "selectedAt": 100.0,
+            }
+            self.assertTrue(write_lyrics_sidecar(library, song_id, selected))
+            manifest = json.loads(
+                (library / song_id / "manifest.json").read_text(encoding="utf-8")
+            )
+            lyric_asset = next(
+                asset for asset in manifest["assets"] if asset["kind"] == "lyrics"
+            )
+            self.assertGreater(lyric_asset["bytes"], 0)
+            self.assertEqual(len(lyric_asset["sha256"]), 64)
+
+            rebuilt = LibraryStore(root / "internal" / "rebuilt.sqlite3")
+            result = reindex_portable_library(rebuilt, library)
+
+            self.assertEqual(result["songs"], 1)
+            self.assertEqual(result["lyrics"], 1)
+            song = rebuilt.get_song(song_id)
+            assert song is not None
+            self.assertTrue(song["ready"])
+            self.assertTrue(song["media"]["original"].endswith("00_original.m4a"))
+            self.assertTrue(song["coverUrl"].endswith("cover.jpg"))
+            lyrics = rebuilt.get_lyrics(song_id)
+            assert lyrics is not None
+            self.assertEqual(lyrics["candidateId"], "manual:portable")
+
+    def test_migration_copies_only_playback_package_and_preserves_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source-library"
+            target = root / "target-library"
+            song_id = "bili-portable-p1"
+            source_song = self._create_song_package(source, song_id)
+            (source_song / "02_vocals.m4a").write_bytes(b"not needed")
+            (source_song / "source_audio_30280.m4a").write_bytes(b"not needed")
+            (source_song / "temporary.wav").write_bytes(b"not needed")
+            store = LibraryStore(root / "catalog.sqlite3")
+            store.upsert_song(
+                {
+                    "id": song_id,
+                    "bvid": "BV1portable",
+                    "cid": 42,
+                    "title": "硬盘里的歌",
+                    "artist": "测试歌手",
+                    "durationSeconds": 123,
+                    "status": "ready",
+                }
+            )
+
+            result = migrate_portable_library(
+                store=store,
+                source_root=source,
+                target_root=target,
+            )
+
+            self.assertEqual(result["songsCopied"], 1)
+            self.assertTrue(result["sourcePreserved"])
+            self.assertTrue((source_song / "02_vocals.m4a").is_file())
+            target_names = {path.name for path in (target / song_id).iterdir()}
+            self.assertEqual(
+                target_names,
+                {
+                    "source_video_80_avc.m4s",
+                    "00_original.m4a",
+                    "01_accompaniment.m4a",
+                    "cover.jpg",
+                    "manifest.json",
+                },
+            )
+            manifest = json.loads(
+                (target / song_id / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertNotIn("vocals", manifest["tracks"])
+            self.assertEqual(
+                {asset["kind"] for asset in manifest["assets"]},
+                {"video", "original", "accompaniment", "cover"},
+            )
+
+    def test_missing_selected_drive_never_creates_an_internal_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            missing_library = root / "unplugged-volume" / "library"
+            state_file = root / "storage-state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "volumeId": "USB-UUID",
+                        "mode": "offline",
+                        "mounted": False,
+                        "writable": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            store = LibraryStore(root / "internal" / "catalog.sqlite3")
+            with patch.dict(
+                os.environ,
+                {"KTV_STORAGE_STATE_FILE": str(state_file)},
+            ):
+                manager = ImportManager(
+                    store=store,
+                    media_root=missing_library,
+                    resume_pending=False,
+                    allow_unavailable=True,
+                )
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "不会自动改用内置存储"):
+                        manager._ensure_media_root()
+                finally:
+                    manager.shutdown()
+            self.assertFalse(missing_library.exists())
+
+    def test_migration_compacts_legacy_playback_wavs_on_the_target_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "legacy-library"
+            target = root / "ssd-library"
+            song_id = "bili-legacy-p1"
+            directory = source / song_id
+            directory.mkdir(parents=True)
+            AudioCompressionTests._write_pcm_wav(directory / "00_original.wav")
+            AudioCompressionTests._write_pcm_wav(directory / "01_accompaniment.wav")
+            (directory / "cover.jpg").write_bytes(b"cover")
+            (directory / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "song": {
+                            "id": song_id,
+                            "bvid": "BV1legacy",
+                            "title": "旧 WAV 歌曲",
+                            "status": "ready",
+                        },
+                        "tracks": {
+                            "original": "00_original.wav",
+                            "accompaniment": "01_accompaniment.wav",
+                        },
+                        "sidecars": {"cover": "cover.jpg"},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            store = LibraryStore(root / "catalog.sqlite3")
+
+            migrate_portable_library(
+                store=store,
+                source_root=source,
+                target_root=target,
+            )
+
+            self.assertTrue((directory / "00_original.wav").is_file())
+            migrated = target / song_id
+            self.assertTrue((migrated / "00_original.m4a").is_file())
+            self.assertTrue((migrated / "01_accompaniment.m4a").is_file())
+            self.assertFalse(any(migrated.glob("*.wav")))
 
 
 class ChunkingTests(unittest.TestCase):
@@ -380,6 +811,41 @@ class WebPrototypeStateTests(unittest.TestCase):
             return_value=[],
         ):
             self.assertEqual(_detect_lan_ipv4(), "192.168.18.95")
+
+    def test_android_join_host_accepts_only_reachable_ipv4(self) -> None:
+        self.assertEqual(_normalize_join_host("192.168.18.95"), "192.168.18.95")
+        self.assertEqual(_normalize_join_host("127.0.0.1"), "")
+        self.assertEqual(_normalize_join_host("169.254.30.4"), "")
+        self.assertEqual(_normalize_join_host("not-an-address"), "")
+
+    def test_join_url_uses_dynamic_android_lan_address(self) -> None:
+        handler = SimpleNamespace(
+            headers={"Host": "127.0.0.1:8765"},
+            server=SimpleNamespace(
+                server_port=8765,
+                join_host="",
+                join_host_provider=lambda: "192.168.18.95",
+            ),
+            _get_join_token=lambda room_id: ("short-lived-token", 0),
+        )
+        url = KtvRequestHandler._join_url(handler)
+        self.assertEqual(
+            url,
+            "http://192.168.18.95:8765/room/03?join=short-lived-token",
+        )
+
+    def test_android_join_url_is_unavailable_without_lan_address(self) -> None:
+        handler = SimpleNamespace(
+            headers={"Host": "127.0.0.1:8765"},
+            server=SimpleNamespace(
+                server_port=8765,
+                join_host="192.168.18.44",
+                join_host_provider=lambda: "",
+            ),
+            _get_join_token=lambda room_id: ("must-not-be-used", 0),
+        )
+        with patch.dict(os.environ, {"KTV_ANDROID_RUNTIME": "1"}):
+            self.assertEqual(KtvRequestHandler._join_url(handler), "")
 
     def test_local_lan_address_is_allowed_only_for_the_controller_host(self) -> None:
         local = SimpleNamespace(

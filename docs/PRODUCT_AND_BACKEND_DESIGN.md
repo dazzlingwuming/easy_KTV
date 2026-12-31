@@ -371,7 +371,7 @@ Web 原型适合产品验证、Windows 主机和手机点歌。正式 Android �
 | `POST` | `/api/bilibili/inspect` | 读取 BVID、分 P 和 DASH 档位 |
 | `GET` | `/api/bilibili/login/status` | host 检查本机 Bilibili 登录状态；不返回 Cookie。 |
 | `POST` | `/api/bilibili/login/start` | host 生成本机扫码登录二维码。 |
-| `GET` | `/api/bilibili/login/qr.png` | host 读取短期二维码 PNG。 |
+| `GET` | `/api/bilibili/login/qr.svg` | host 读取短期二维码 SVG。 |
 | `POST` | `/api/bilibili/login/poll` | host 单次轮询扫码状态。 |
 | `POST` | `/api/bilibili/login/cancel` | host 取消并清理短期二维码状态。 |
 | `POST` | `/api/imports` | 创建视频/音频缓存与分离任务 |
