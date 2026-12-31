@@ -1,6 +1,9 @@
 <resources>
     <string name="app_name">Easy KTV</string>
     <string name="starting">正在启动本机 KTV…</string>
+    <string name="reopening">正在重新打开界面…</string>
+    <string name="webview_failed">界面无法响应，请重新打开。</string>
+    <string name="reopen">重新打开</string>
     <string name="runtime_channel">KTV 本机服务</string>
     <string name="runtime_notification">曲库、下载与音频处理正在本机运行</string>
     <string name="runtime_error">KTV 启动失败</string>

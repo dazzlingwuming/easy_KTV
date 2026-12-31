@@ -1,772 +1,320 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" class="awaiting">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#07111f">
-  <meta name="description" content="声屿 KTV：基于 Bilibili 片源与本地轻量伴奏处理的家庭 KTV 界面原型。">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>声屿 KTV</title>
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var ua = navigator.userAgent;
+      var version = /(?:Chrome|Chromium)\/(\d+)/.exec(ua);
+      var tv = !!(window.KtvNativePlayer || window.EasyKtvAndroid ||
+        /Android TV|SmartTV|GoogleTV|TV Box|WebView|; wv\)|\bAFT\w*\b|\bTV\b/i.test(ua));
+      var low = tv || (version && +version[1] < 80) || navigator.deviceMemory <= 2;
+      var theme = "fresh", lite = "auto";
+      try {
+        theme = localStorage.getItem("ktv-theme") || theme;
+        lite = localStorage.getItem("ktv-lite") || lite;
+      } catch (e) {}
+      function apply() {
+        var hour = new Date().getHours();
+        root.dataset.theme = theme === "auto" ? (hour < 7 || hour >= 19 ? "night" : "fresh") : theme;
+        root.dataset.preference = theme;
+        root.dataset.lite = lite;
+        root.classList.toggle("lite", lite === "on" || (lite === "auto" && !!low));
+      }
+      window.ktvAppearance = function (name, value) {
+        if (name === "theme") theme = value;
+        else lite = value;
+        apply();
+        try { localStorage.setItem("ktv-" + name, value); return true; } catch (e) { return false; }
+      };
+      if (tv) root.classList.add("tv");
+      if (location.pathname.indexOf("/room/") === 0) root.classList.add("guest");
+      apply();
+      setInterval(function () { if (theme === "auto") apply(); }, 60000);
+    }());
+  </script>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <script>
-    if (window.location.pathname.startsWith("/room/")) {
-      document.body.classList.add("is-room-guest");
-      document.title = "声屿 KTV · 手机点歌";
-    }
-  </script>
-  <a class="skip-link" href="#main-content">跳到主要内容</a>
-
-  <div class="ambient ambient-one" aria-hidden="true"></div>
-  <div class="ambient ambient-two" aria-hidden="true"></div>
-
-  <div class="app-shell" id="appShell">
-    <button class="mobile-drawer-backdrop" id="mobileDrawerBackdrop" type="button" aria-label="关闭移动抽屉" aria-hidden="true" tabindex="-1"></button>
-    <aside class="side-nav" id="sideNav" aria-label="主导航">
-      <button class="brand" type="button" data-view-target="home" aria-label="返回首页">
-        <span class="brand-mark" aria-hidden="true">
-          <span></span><span></span><span></span>
-        </span>
-        <span class="brand-copy">
-          <strong>声屿</strong>
-          <small>KTV</small>
-        </span>
-      </button>
-
-      <div class="side-nav-scroll">
-        <nav class="nav-list">
-          <button class="nav-item is-active" type="button" data-view-target="home" aria-current="page">
-            <span class="nav-icon icon-home" aria-hidden="true"></span>
-            <span>发现</span>
-          </button>
-          <button class="nav-item" type="button" data-view-target="search">
-            <span class="nav-icon icon-search" aria-hidden="true"></span>
-            <span>搜索</span>
-          </button>
-          <button class="nav-item" type="button" data-view-target="charts">
-            <span class="nav-icon icon-chart" aria-hidden="true"></span>
-            <span>热榜</span>
-          </button>
-          <button class="nav-item" type="button" data-view-target="artists">
-            <span class="nav-icon icon-artist" aria-hidden="true"></span>
-            <span>歌手</span>
-          </button>
-          <button class="nav-item" type="button" data-view-target="library">
-            <span class="nav-icon icon-library" aria-hidden="true"></span>
-            <span>曲库</span>
-          </button>
-        </nav>
-
-        <div class="nav-spacer"></div>
-
-        <nav class="nav-list nav-list-secondary" aria-label="管理导航">
-          <button class="nav-item" type="button" data-view-target="tasks">
-            <span class="nav-icon icon-tasks" aria-hidden="true"></span>
-            <span>任务</span>
-            <span class="nav-badge" id="taskBadge">2</span>
-          </button>
-          <button class="nav-item" type="button" data-view-target="settings">
-            <span class="nav-icon icon-settings" aria-hidden="true"></span>
-            <span>设置</span>
-          </button>
-        </nav>
-
-        <div class="device-status" title="本机引擎状态">
-          <span class="status-dot"></span>
-          <span>
-            <strong>本机在线</strong>
-            <small>低配模式</small>
-          </span>
-        </div>
-      </div>
+  <div id="appShell">
+    <aside id="sideNav" data-region>
+      <div class="brand" data-icon="wave">声屿 KTV</div>
+      <nav class="nav-list" aria-label="主导航">
+        <button data-view-target="home" data-icon="mic" aria-current="page">点歌</button>
+        <button data-view-target="artists" data-icon="artist" class="wide">歌手</button>
+        <button data-view-target="charts" data-icon="chart" class="wide">常唱榜</button>
+        <button data-view-target="library" data-icon="disc">曲库<span class="badge" id="taskBadge" hidden></span></button>
+        <button id="mobileQueueButton" data-view-target="queue" data-icon="queue">已点<span class="badge" id="queueCount">0</span></button>
+        <button id="mobilePlayerButton" class="phone host" data-icon="screen">演唱</button>
+        <button data-view-target="settings" data-icon="settings">设置</button>
+      </nav>
     </aside>
-
-    <div class="main-column">
-      <header class="guest-order-header" aria-label="包厢扫码点歌">
-        <div class="guest-room-identity">
-          <span class="guest-room-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span><small>声屿 KTV · 星海 03</small><strong>手机点歌</strong></span>
-        </div>
-        <button class="guest-queue-button" id="guestQueueButton" type="button" aria-controls="queuePanel" aria-expanded="false">
-          <span>已点</span><strong id="guestQueueCount">5</strong>
-        </button>
-      </header>
-      <header class="topbar">
-        <button class="mobile-menu-button" id="mobileMenuButton" type="button" aria-label="打开导航" aria-controls="sideNav" aria-expanded="false">☰</button>
-        <label class="global-search">
-          <span aria-hidden="true">⌕</span>
-          <input id="globalSearch" type="search" autocomplete="off" placeholder="搜歌名、歌手，或粘贴 B 站 BV 号" aria-label="搜索歌曲">
-          <kbd>Ctrl K</kbd>
-        </label>
-        <div class="topbar-actions">
-          <button class="source-status" id="sourceStatusButton" type="button" data-view-target="settings">
-            <span class="source-logo" aria-hidden="true">B</span>
-            <span>
-              <small>片源</small>
-              <strong id="sourceStatusText">Bilibili 可选登录</strong>
-            </span>
+    <div class="workspace">
+      <div class="status" id="connection" role="status" data-region>
+        <span>正在连接房间…</span><button id="retryRoom" hidden>重试</button>
+      </div>
+      <form id="searchForm" data-region role="search">
+        <input type="search" id="pageSearchInput" aria-label="搜歌" placeholder="输入歌名或歌手" autocomplete="off" enterkeyhint="search">
+        <button type="submit" class="primary" id="pageSearchButton" data-icon="search">搜歌</button>
+      </form>
+      <main id="main-content" data-region>
+        <section class="view is-active" data-view="home">
+          <div class="phone shortcuts">
+            <button data-view-target="artists" data-icon="artist">歌手</button>
+            <button data-view-target="charts" data-icon="chart">常唱榜</button>
+          </div>
+          <button class="join-card host" id="openJoinButton" data-icon="phone">
+            <span><strong>手机扫码点歌</strong><small id="joinSummary">连上同一 Wi-Fi，扫码加入房间</small></span>
+            <img id="homeQr" alt="点歌二维码" hidden><b>查看二维码</b>
           </button>
-          <button class="room-button" id="roomButton" type="button" aria-haspopup="dialog">
-            <span class="room-avatar" aria-hidden="true">03</span>
-            <span>
-              <small>当前包房</small>
-              <strong>星海 · 03</strong>
-            </span>
-            <span aria-hidden="true">⌄</span>
-          </button>
-        </div>
-      </header>
-
-      <main class="main-content" id="main-content" tabindex="-1">
-        <section class="view is-active" data-view="home" aria-labelledby="homeTitle">
-          <div class="hero-card">
-            <div class="hero-image" aria-hidden="true"></div>
-            <div class="hero-scrim" aria-hidden="true"></div>
-            <div class="hero-content">
-              <div class="eyebrow"><span></span> 今晚 · 星海包房</div>
-              <h1 id="homeTitle">把今晚，<br>唱成现场。</h1>
-              <p>从 B 站找到想唱的歌，本机会提前生成伴奏。<br>开唱时只播放已就绪资源，低配设备也能稳稳跟上。</p>
-              <div class="hero-actions">
-                <button class="primary-button" id="openPlayerButton" type="button">
-                  <span class="button-play" aria-hidden="true">▶</span>
-                  打开演唱屏
-                </button>
-                <button class="secondary-button" id="openJoinButton" type="button">
-                  <span aria-hidden="true">⌗</span>
-                  手机扫码点歌
-                </button>
-              </div>
-            </div>
-            <div class="hero-now">
-              <div class="hero-now-label">
-                <span class="equalizer" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-                正在播放
-              </div>
-              <strong id="heroNowTitle">青花瓷</strong>
-              <span id="heroNowArtist">周杰伦 · 伴奏模式</span>
-              <div class="hero-progress"><i id="heroProgress"></i></div>
-              <div class="hero-time"><span id="heroElapsed">01:18</span><span id="heroDuration">04:04</span></div>
-            </div>
-          </div>
-
-          <div class="section-heading">
-            <div>
-              <span class="section-kicker">为今晚挑选</span>
-              <h2>大家都在唱</h2>
-            </div>
-            <div class="category-tabs" role="tablist" aria-label="歌曲分类">
-              <button class="category-tab is-active" type="button" data-category="all" role="tab" aria-selected="true">推荐</button>
-              <button class="category-tab" type="button" data-category="mandarin" role="tab" aria-selected="false">华语</button>
-              <button class="category-tab" type="button" data-category="cantonese" role="tab" aria-selected="false">粤语</button>
-              <button class="category-tab" type="button" data-category="duet" role="tab" aria-selected="false">对唱</button>
-              <button class="category-tab" type="button" data-category="nostalgia" role="tab" aria-selected="false">经典</button>
-            </div>
-            <button class="text-button" type="button" data-view-target="charts">查看热榜 <span aria-hidden="true">→</span></button>
-          </div>
-
-          <div class="song-grid" id="recommendedGrid" aria-live="polite"></div>
-
-          <div class="home-bottom-grid">
-            <section class="quick-picks" aria-labelledby="quickPicksTitle">
-              <div class="section-heading compact">
-                <div>
-                  <span class="section-kicker">按心情选歌</span>
-                  <h2 id="quickPicksTitle">今晚想唱什么</h2>
-                </div>
-              </div>
-              <div class="mood-grid">
-                <button class="mood-card mood-card-blue" type="button" data-search-preset="经典">
-                  <span class="mood-icon" aria-hidden="true">✦</span>
-                  <strong>开场不冷场</strong>
-                  <small>熟悉前奏一响，全桌都会唱</small>
-                </button>
-                <button class="mood-card mood-card-coral" type="button" data-search-preset="对唱">
-                  <span class="mood-icon" aria-hidden="true">∞</span>
-                  <strong>默契对唱</strong>
-                  <small>把麦递给今晚最有默契的人</small>
-                </button>
-                <button class="mood-card mood-card-violet" type="button" data-search-preset="高音">
-                  <span class="mood-icon" aria-hidden="true">↗</span>
-                  <strong>高音挑战</strong>
-                  <small>升降调已备好，尽管放开唱</small>
-                </button>
-              </div>
-            </section>
-
-            <section class="room-summary" aria-labelledby="roomSummaryTitle">
-              <div class="room-summary-top">
-                <span class="room-ring" aria-hidden="true"><i></i></span>
-                <div>
-                  <span class="section-kicker">今晚战况</span>
-                  <h2 id="roomSummaryTitle">星海 · 03</h2>
-                </div>
-                <span class="live-label"><i></i> 进行中</span>
-              </div>
-              <div class="room-stats">
-                <div><strong>7</strong><span>已唱歌曲</span></div>
-                <div><strong>5</strong><span>等候演唱</span></div>
-                <div><strong>4</strong><span>在线点歌</span></div>
-              </div>
-              <div class="singer-stack" aria-label="当前房间成员">
-                <span style="--avatar:#5b8cff">林</span>
-                <span style="--avatar:#ff826e">周</span>
-                <span style="--avatar:#a67cff">乔</span>
-                <span style="--avatar:#27c5a6">陈</span>
-                <button id="inviteRoomButton" type="button" aria-label="邀请成员">＋</button>
-                <small>把手机连到同一 Wi-Fi，即可一起点歌</small>
-              </div>
-            </section>
-          </div>
+          <div id="homeLists"></div>
         </section>
-
-        <section class="view" data-view="search" aria-labelledby="searchTitle">
-          <div class="page-heading">
-            <div>
-              <span class="section-kicker">Bilibili 全站片源</span>
-              <h1 id="searchTitle">找一首想唱的歌</h1>
-              <p>同时搜索本地曲库和 B站；选中片源后可缓存视频、提取原唱并生成伴奏。</p>
-            </div>
-            <button class="outline-button" id="importBvidButton" type="button">粘贴 BV 号导入</button>
-          </div>
-          <label class="page-search">
-            <span aria-hidden="true">⌕</span>
-            <input id="pageSearchInput" type="search" autocomplete="off" placeholder="试试“周杰伦”、“后来”或 BV1…">
-            <button id="pageSearchClear" type="button" aria-label="清空搜索">×</button>
-          </label>
-          <div class="search-suggestions" id="searchSuggestions">
-            <span>热搜：</span>
-            <button type="button" data-query="周杰伦">周杰伦</button>
-            <button type="button" data-query="经典粤语">经典粤语</button>
-            <button type="button" data-query="男女对唱">男女对唱</button>
-            <button type="button" data-query="高音">高音挑战</button>
-          </div>
-          <div class="result-toolbar">
-            <div>
-              <strong id="resultCount">本地曲库 · 12 首</strong>
-              <span class="search-connection" id="searchConnection"><i></i>B站实时搜索待命</span>
-            </div>
-            <div>
-              <button class="filter-button is-active" type="button" data-ready-filter="all">全部</button>
-              <button class="filter-button" type="button" data-ready-filter="ready">伴奏已就绪</button>
-              <button class="filter-button" type="button" data-ready-filter="remote">需处理</button>
-            </div>
-          </div>
-          <div class="search-results" id="searchResults" aria-live="polite"></div>
+        <section class="view" data-view="search">
+          <h1>搜索结果</h1>
+          <div id="searchConnection" role="status"></div>
+          <div id="searchResults"></div>
         </section>
-
-        <section class="view" data-view="charts" aria-labelledby="chartsTitle">
-          <div class="page-heading">
-            <div>
-              <span class="section-kicker">本房间 · 最近 30 天</span>
-              <h1 id="chartsTitle">热唱榜</h1>
-              <p>综合点播次数、完整演唱率和本地伴奏就绪度排序。</p>
-            </div>
-            <div class="segmented-control" aria-label="榜单周期">
-              <button class="is-active" type="button">周榜</button>
-              <button type="button">月榜</button>
-            </div>
-          </div>
-          <div class="charts-layout">
-            <article class="chart-feature">
-              <div class="chart-feature-bg" aria-hidden="true"></div>
-              <span class="chart-number">01</span>
-              <div>
-                <span class="chart-badge">连续 4 周上榜</span>
-                <h2>青花瓷</h2>
-                <p>周杰伦 · 华语流行</p>
-                <button class="primary-button small" type="button" data-add-song="song-qhc">＋ 点唱</button>
-              </div>
-            </article>
-            <div class="chart-list" id="chartList"></div>
-          </div>
+        <section class="view" data-view="artists">
+          <h1>歌手</h1>
+          <div id="artistGrid"></div>
         </section>
-
-        <section class="view" data-view="artists" aria-labelledby="artistsTitle">
-          <div class="page-heading">
-            <div>
-              <span class="section-kicker">按歌手找歌</span>
-              <h1 id="artistsTitle">歌手</h1>
-              <p>中文名支持拼音首字母定位；常唱歌手会优先展示。</p>
-            </div>
-          </div>
-          <div class="artist-index" role="navigation" aria-label="歌手首字母">
-            <button class="is-active" type="button" data-artist-initial="all" aria-current="true">热门</button>
-            <button type="button" data-artist-initial="A">A</button><button type="button" data-artist-initial="B">B</button><button type="button" data-artist-initial="C">C</button>
-            <button type="button" data-artist-initial="D">D</button><button type="button" data-artist-initial="E">E</button><button type="button" data-artist-initial="F">F</button>
-            <button type="button" data-artist-initial="G">G</button><button type="button" data-artist-initial="H">H</button><button type="button" data-artist-initial="J">J</button>
-            <button type="button" data-artist-initial="L">L</button><button type="button" data-artist-initial="T">T</button><button type="button" data-artist-initial="W">W</button><button type="button" data-artist-initial="Z">Z</button>
-          </div>
-          <div class="artist-grid" id="artistGrid" aria-live="polite"></div>
+        <section class="view" data-view="charts">
+          <h1>本地常唱</h1>
+          <p>按本房间的开唱次数排序，暂停和重唱不重复计数。</p>
+          <div id="chartList"></div>
         </section>
-
-        <section class="view" data-view="library" aria-labelledby="libraryTitle">
-          <div class="page-heading">
-            <div>
-              <span class="section-kicker">离线优先</span>
-              <h1 id="libraryTitle">本地曲库</h1>
-              <p>已就绪的歌曲不依赖网络；播放前会校验视频、原唱和伴奏是否完整。</p>
-            </div>
-            <button class="outline-button" type="button" data-view-target="tasks">查看处理任务</button>
+        <section class="view" data-view="library">
+          <div class="heading">
+            <h1>曲库</h1>
+            <button class="host" id="importBvidButton" data-icon="plus">导入视频</button>
           </div>
-          <div class="storage-card">
-            <div class="storage-visual" aria-hidden="true">
-              <div class="storage-ring" id="storageRing">
-                <strong id="storageFreePercent">—</strong><span>可用空间</span>
+          <h2>正在准备</h2>
+          <div id="taskList"></div>
+          <div class="heading"><h2>本地歌曲</h2>
+            <button id="librarySort" data-icon="sort">最近添加</button>
+          </div>
+          <div id="libraryList"></div>
+        </section>
+        <section class="view" data-view="settings">
+          <h1>设置</h1>
+          <div class="panel">
+            <h2>主题</h2>
+            <div id="themes" class="choices">
+              <button data-palette="fresh"><i data-theme="fresh"></i>清新</button>
+              <button data-palette="night"><i data-theme="night"></i>夜间</button>
+              <button data-palette="ocean"><i data-theme="ocean"></i>深海</button>
+              <button data-palette="peach"><i data-theme="peach"></i>蜜桃</button>
+              <button data-palette="auto"><i data-theme="auto"></i>自动</button>
+            </div>
+            <small>自动主题在 19:00 至次日 7:00 使用夜间色。</small>
+            <div class="setting">
+              <div><h2>轻量模式</h2><small id="liteStatus"></small></div>
+              <div class="choices">
+                <button data-lite-choice="auto">自动</button>
+                <button data-lite-choice="on">开启</button>
+                <button data-lite-choice="off">关闭</button>
               </div>
             </div>
-            <div class="storage-copy">
-              <span class="section-kicker">本机存储</span>
-              <h2 id="storageAvailable">正在读取存储信息…</h2>
-              <p id="storageDetails">连接本机服务后显示实际曲库与可用空间。</p>
-              <div class="storage-bar" id="storageBar" aria-hidden="true">
-                <i class="storage-video" id="storageVideoSegment"></i>
-                <i class="storage-audio" id="storageAudioSegment"></i>
-                <i class="storage-other" id="storageOtherSegment"></i>
-                <i class="storage-free" id="storageFreeSegment"></i>
-              </div>
-              <div class="storage-legend">
-                <span><i class="legend-video"></i> 视频</span>
-                <span><i class="legend-audio"></i> 音轨</span>
-                <span><i class="legend-other"></i> 其他已用</span>
-                <span><i class="legend-free"></i> 可用</span>
+          </div>
+          <div class="panel">
+            <div class="setting host">
+              <label for="musicVolumeRange">音量</label>
+              <div class="actions"><input id="musicVolumeRange" type="range" min="0" max="100" value="82"><output>82%</output></div>
+            </div>
+            <div class="setting">
+              <h2>下载画质</h2>
+              <div class="choices" id="maxVideoHeightSelect">
+                <button data-quality="480">480p</button>
+                <button data-quality="720">720p</button>
+                <button data-quality="1080">1080p</button>
               </div>
             </div>
-            <button class="ghost-square-button" type="button" data-view-target="settings" aria-label="打开存储设置">→</button>
-          </div>
-          <div class="library-toolbar">
-            <h2>已下载歌曲</h2>
-            <div>
-              <button class="filter-button is-active" type="button" data-library-sort="recent" aria-pressed="true">最近添加</button>
-              <button class="filter-button" type="button" data-library-sort="artist" aria-pressed="false">歌手分组</button>
-              <button class="filter-button" type="button" data-library-sort="size" aria-pressed="false">占用空间</button>
+            <div class="setting host">
+              <div><h2 id="bilibiliAccountTitle">哔哩哔哩</h2><small id="bilibiliAccountDetail">登录后可下载账号支持的画质。</small></div>
+              <div class="actions"><button id="bilibiliLoginButton">扫码登录</button><button id="bilibiliRefreshButton">检查登录</button></div>
             </div>
           </div>
-          <div class="library-table" id="libraryTable"></div>
-          <nav class="library-pagination" id="libraryPagination" aria-label="本地曲库分页" aria-live="polite"></nav>
-        </section>
-
-        <section class="view" data-view="tasks" aria-labelledby="tasksTitle">
-          <div class="page-heading">
-            <div>
-              <span class="section-kicker">入库流水线</span>
-              <h1 id="tasksTitle">处理任务</h1>
-              <p>下载、解码、分离和封装分阶段执行；失败后保留检查点，可安全重试。</p>
-            </div>
-            <button class="outline-button" id="newImportButton" type="button">＋ 新建导入</button>
+          <div class="panel host">
+            <div class="heading"><h2>曲库存储</h2><button id="refreshStorageButton">刷新设备</button></div>
+            <strong id="storageAvailable"></strong><small id="storageDetails"></small>
+            <div id="storageDeviceSummary"></div>
+            <div id="storageVolumeList"></div>
           </div>
-          <div class="pipeline-strip" aria-label="歌曲处理流程">
-            <div class="pipeline-step is-complete"><span>1</span><strong>解析片源</strong><small>BVID + CID</small></div>
-            <i>→</i>
-            <div class="pipeline-step is-complete"><span>2</span><strong>下载缓存</strong><small>DASH 视频 / 音频</small></div>
-            <i>→</i>
-            <div class="pipeline-step is-active"><span>3</span><strong>生成人声轨</strong><small>11 秒低内存分块</small></div>
-            <i>→</i>
-            <div class="pipeline-step"><span>4</span><strong>校验发布</strong><small>严格等长后入库</small></div>
-          </div>
-          <div class="task-summary">
-            <div><span class="summary-icon running">↻</span><strong>2</strong><small>处理中</small></div>
-            <div><span class="summary-icon waiting">⋯</span><strong>3</strong><small>等待中</small></div>
-            <div><span class="summary-icon done">✓</span><strong>84</strong><small>已完成</small></div>
-            <div><span class="summary-icon failed">!</span><strong>1</strong><small>需处理</small></div>
-          </div>
-          <div class="task-list" id="taskList"></div>
-        </section>
-
-        <section class="view" data-view="settings" aria-labelledby="settingsTitle">
-          <div class="page-heading">
-            <div>
-              <span class="section-kicker">设备与体验</span>
-              <h1 id="settingsTitle">系统设置</h1>
-              <p>设置只保存在本机；B 站登录凭据不会离开这台设备。</p>
-            </div>
-            <span class="save-state" id="saveState"><i></i> 设置已保存</span>
-          </div>
-          <div class="settings-layout">
-            <div class="settings-menu" role="tablist" aria-label="设置分类">
-              <button class="is-active" type="button" data-setting-target="playback">播放与声音 <span>→</span></button>
-              <button type="button" data-setting-target="source">B站片源 <span>→</span></button>
-              <button type="button" data-setting-target="storage">存储与性能 <span>→</span></button>
-              <button type="button" data-setting-target="room">房间与设备 <span>→</span></button>
-              <button type="button" data-setting-target="about">关于 <span>→</span></button>
-            </div>
-            <div class="settings-panels">
-              <section class="settings-panel is-active" data-setting-panel="playback">
-                <div class="settings-section-heading">
-                  <div><span class="section-kicker">播放与声音</span><h2>让每一次切换都自然</h2></div>
-                  <span class="quality-chip">推荐配置</span>
-                </div>
-                <div class="setting-row">
-                  <div><strong>默认演唱模式</strong><small>歌曲开始时使用哪条音轨</small></div>
-                  <div class="segmented-control">
-                    <button class="is-active" type="button">伴奏</button>
-                    <button type="button">原唱</button>
-                  </div>
-                </div>
-                <label class="setting-row range-row">
-                  <div><strong>音乐音量</strong><small>不会影响麦克风混音</small></div>
-                  <input id="musicVolumeRange" type="range" min="0" max="100" value="82">
-                  <output for="musicVolumeRange">82%</output>
-                </label>
-                <label class="setting-row range-row">
-                  <div><strong>音轨切换淡化</strong><small>原唱/伴奏切换时避免爆音</small></div>
-                  <input id="crossfadeRange" type="range" min="20" max="500" step="10" value="120">
-                  <output for="crossfadeRange">120 ms</output>
-                </label>
-                <div class="setting-row">
-                  <div><strong>播放前完整校验</strong><small>缺少任一轨道时不自动开唱</small></div>
-                  <button class="switch is-on" type="button" role="switch" aria-checked="true"><span></span></button>
-                </div>
-              </section>
-
-              <section class="settings-panel" data-setting-panel="source">
-                <div class="settings-section-heading">
-                  <div><span class="section-kicker">Bilibili 片源</span><h2>只从一个来源获取媒体</h2></div>
-                  <span class="connection-chip is-idle" id="bilibiliConnectionChip"><i></i><span>未检查登录状态</span></span>
-                </div>
-                <div class="account-card">
-                  <span class="source-logo large" aria-hidden="true">B</span>
-                  <div><strong id="bilibiliAccountTitle">本地 Cookie 登录</strong><small id="bilibiliAccountDetail">扫码后只在本机保存凭据，用于读取账号有权访问的 DASH 档位。</small></div>
-                  <button class="outline-button small" id="bilibiliRefreshButton" type="button">检查状态</button>
-                  <button class="primary-button small" id="bilibiliLoginButton" type="button">扫码登录</button>
-                </div>
-                <div class="setting-row">
-                  <div><strong>视频清晰度上限</strong><small>低配设备优先 H.264 硬解</small></div>
-                  <select id="maxVideoHeightSelect" aria-label="视频清晰度上限"><option value="1080">1080P</option><option value="720">720P</option><option value="480">480P</option></select>
-                </div>
-                <div class="setting-row">
-                  <div><strong>优先高品质音频</strong><small>FLAC / 杜比可用时优先，失败回退普通 DASH</small></div>
-                  <span class="quality-chip">自动优先</span>
-                </div>
-                <div class="notice-box"><strong>使用提醒</strong><p>仅处理你有权访问和使用的内容。播放地址存在时效性，系统会缓存媒体，不会长期保存 CDN 临时地址。</p></div>
-              </section>
-
-              <section class="settings-panel" data-setting-panel="storage">
-                <div class="settings-section-heading">
-                  <div><span class="section-kicker">曲库位置</span><h2>外置硬盘与数据保留</h2></div>
-                  <button class="outline-button small" id="refreshStorageButton" type="button">刷新设备</button>
-                </div>
-                <div class="storage-device-summary" id="storageDeviceSummary">
-                  <div>
-                    <span>当前曲库</span>
-                    <strong>正在读取存储设备…</strong>
-                    <small>外置硬盘会按 UUID 记忆，不会按插入顺序猜测。</small>
-                  </div>
-                </div>
-                <div class="storage-volume-list" id="storageVolumeList" aria-live="polite">
-                  <div class="storage-volume-empty">正在读取可用存储设备…</div>
-                </div>
-                <div class="notice-box storage-retention-note" id="storageRetentionNote">
-                  <strong>卸载时的数据选择</strong>
-                  <p>Android 10 及以上卸载本应用时，系统会询问是否保留应用数据。选择保留后，重新安装可从硬盘清单恢复歌曲；不同品牌系统的实际提示以设备为准。</p>
-                </div>
-                <div class="performance-grid compact">
-                  <div><span>内置临时曲库</span><strong>≤ 2 GB</strong><small>没有外置硬盘时仍可使用，但会保留 1 GB 安全余量</small></div>
-                  <div><span>曲库索引</span><strong>内部 SQLite</strong><small>每块硬盘独立索引，歌曲媒体不占机顶盒内部空间</small></div>
-                  <div><span>便携歌曲包</span><strong>6 项内容</strong><small>MV、原唱、伴奏、歌词、封面和自恢复清单</small></div>
-                </div>
-              </section>
-
-              <section class="settings-panel" data-setting-panel="room">
-                <div class="settings-section-heading">
-                  <div><span class="section-kicker">房间与设备</span><h2>星海 · 03</h2></div>
-                </div>
-                <div class="device-list">
-                  <div><span class="device-icon">▣</span><div><strong>客厅电视</strong><small>本机播放屏 · 1920 × 1080</small></div><span class="device-online">当前设备</span></div>
-                  <div><span class="device-icon">◉</span><div><strong>无线麦克风接收器</strong><small>USB Audio · 48 kHz</small></div><span class="device-online">已连接</span></div>
-                  <div><span class="device-icon">⌁</span><div><strong>手机点歌端</strong><small>4 台设备 · 同一局域网</small></div><button class="text-button" type="button" id="showJoinCodeButton">查看二维码</button></div>
-                </div>
-              </section>
-
-              <section class="settings-panel" data-setting-panel="about">
-                <div class="about-brand">
-                  <span class="brand-mark large" aria-hidden="true"><span></span><span></span><span></span></span>
-                  <div><h2>声屿 KTV</h2><p>低配设备也能拥有完整的家庭 KTV。</p></div>
-                </div>
-                <div class="about-list">
-                  <div><span>原型版本</span><strong>0.4.0 Functional Preview</strong></div>
-                  <div><span>音轨引擎</span><strong>sherpa-onnx · Spleeter 2-stem FP16</strong></div>
-                  <div><span>媒体来源</span><strong>Bilibili DASH</strong></div>
-                  <div><span>运行方式</span><strong>本地优先 · CPU Only</strong></div>
-                </div>
-              </section>
-            </div>
+          <div class="panel">
+            <h2>关于声屿 KTV</h2>
+            <p>方向键移动，确认键选择，返回键退出当前操作。演唱屏收起控制后，可用左右键快退或快进 5 秒。</p>
+            <p id="about"></p><p id="diagnostic"></p>
+            <button data-search="">去搜歌</button>
           </div>
         </section>
       </main>
-
-      <nav class="mobile-bottom-nav" aria-label="移动端主导航">
-        <button class="is-active" type="button" data-view-target="home"><span class="nav-icon icon-home"></span>发现</button>
-        <button type="button" data-view-target="search"><span class="nav-icon icon-search"></span>搜索</button>
-        <button type="button" id="mobilePlayerButton"><span class="mobile-player-main">▶</span>演唱</button>
-        <button type="button" data-view-target="charts"><span class="nav-icon icon-chart"></span>热榜</button>
-        <button type="button" id="mobileQueueButton" aria-controls="queuePanel" aria-expanded="false"><span class="nav-icon icon-tasks"></span>已点<i id="mobileQueueCount">5</i></button>
-      </nav>
     </div>
-
-    <aside class="queue-panel" id="queuePanel" aria-label="已点歌曲" aria-hidden="false">
-      <div class="queue-header">
-        <div>
-          <span class="section-kicker">今晚歌单</span>
-          <h2>已点歌曲 <span id="queueCount">5</span></h2>
-        </div>
-        <div>
-          <button class="icon-button" id="queueHistoryButton" type="button" aria-label="查看已唱历史">↶</button>
-          <button class="icon-button queue-close-button" id="queueCloseButton" type="button" aria-label="关闭队列">×</button>
-        </div>
-      </div>
-
-      <article class="now-playing-card">
-        <div class="now-playing-art" aria-hidden="true">
-          <span class="vinyl-disc"></span>
-          <span class="playing-bars"><i></i><i></i><i></i></span>
-        </div>
-        <div class="now-playing-copy">
-          <span>正在演唱 · <b id="nowSinger">林一</b></span>
-          <strong id="nowTitle">青花瓷</strong>
-          <small id="nowArtist">周杰伦</small>
-        </div>
-        <button class="more-button" type="button" aria-label="更多播放选项">•••</button>
-        <div class="now-playing-progress"><i id="queueProgress"></i></div>
-        <div class="now-playing-time"><span id="queueElapsed">01:18</span><span id="queueDuration">04:04</span></div>
-      </article>
-
-      <div class="queue-subheading">
-        <span>接下来</span>
-        <button id="clearQueueButton" type="button">清空</button>
-      </div>
-      <div class="queue-list" id="queueList" aria-live="polite"></div>
-
-      <div class="queue-spacer"></div>
-      <div class="player-quick-controls">
-        <button id="originalModeButton" type="button" aria-pressed="false">
-          <span>原</span>
-          <small>原唱</small>
-        </button>
-        <button id="pitchButton" type="button">
-          <span>♭</span>
-          <small>降调</small>
-        </button>
-        <button class="main-control" id="queuePlayButton" type="button" aria-label="暂停">Ⅱ</button>
-        <button id="nextButton" type="button">
-          <span>↠</span>
-          <small>切歌</small>
-        </button>
-        <button id="replayButton" type="button">
-          <span>↶</span>
-          <small>重唱</small>
-        </button>
-      </div>
-      <button class="open-player-wide" id="openPlayerWideButton" type="button">
-        <span>▣</span> 打开全屏演唱
-      </button>
+    <aside id="queuePanel" data-region aria-label="已点">
+      <div class="heading"><h1>已点</h1><button class="host" id="clearQueueButton" hidden>清空待唱</button></div>
+      <h2>正在唱</h2>
+      <div id="queueNow"></div>
+      <h2>待唱</h2>
+      <div id="queueList"></div>
     </aside>
+    <footer id="playBar" data-region>
+      <div id="nowPlaying"><strong id="nowTitle">还没点歌，去点一首</strong><small id="nowArtist"></small></div>
+      <div class="bar-actions host">
+        <button id="queuePlayButton" data-icon="play">播放</button>
+        <button id="originalModeButton" data-icon="mic">原唱/伴奏</button>
+        <button id="pitchButton" data-icon="pitch" class="wide">升降调</button>
+        <button id="replayButton" data-icon="repeat" class="wide">重唱</button>
+        <button id="nextButton" data-icon="next">切歌</button>
+        <button id="openPlayerButton" class="primary" data-icon="screen">演唱屏</button>
+      </div>
+      <div class="guest-only">手机点歌 · 播放由大屏控制</div>
+      <div class="track"><i id="queueProgress"></i></div>
+    </footer>
   </div>
 
-  <div class="dialog-backdrop" id="dialogBackdrop" hidden></div>
-
-  <dialog class="song-dialog" id="songDialog" aria-labelledby="songDialogTitle">
-    <button class="dialog-close" type="button" data-close-dialog aria-label="关闭">×</button>
-    <div class="song-dialog-cover" id="songDialogCover" aria-hidden="true">
-      <span class="cover-source">B站片源</span>
-      <span class="cover-note">♪</span>
+  <div id="dialogBackdrop" hidden></div>
+  <dialog id="songDialog" aria-labelledby="songDialogTitle">
+    <header><h2 id="songDialogTitle"></h2><button data-close-dialog>返回</button></header>
+    <p id="songDialogArtist"></p><p id="songDialogQuality"></p>
+    <label for="singerNameInput">演唱人</label>
+    <input id="singerNameInput" maxlength="12" placeholder="本桌">
+    <div class="actions">
+      <button id="confirmAddSongButton" class="primary" autofocus>点歌</button>
+      <button id="startSongButton" class="host">立即演唱</button>
+      <button id="openLyricsButton" class="host">选择歌词</button>
     </div>
-    <div class="song-dialog-content">
-      <span class="section-kicker">点唱确认</span>
-      <h2 id="songDialogTitle">青花瓷</h2>
-      <p id="songDialogArtist">周杰伦 · 04:04</p>
-      <div class="dialog-quality" id="songDialogQuality">
-        <span><i></i> 伴奏已就绪</span>
-        <span>1080P H.264</span>
-        <span>222 kbps</span>
+  </dialog>
+  <dialog id="joinDialog" aria-labelledby="joinDialogTitle">
+    <header><h2 id="joinDialogTitle">手机扫码点歌</h2><button data-close-dialog>返回</button></header>
+    <img class="join-qr-image" alt="房间二维码" hidden>
+    <p class="join-hint"></p>
+    <div class="actions"><button id="showJoinCodeButton">刷新二维码</button><button id="copyJoinUrl">复制链接</button></div>
+  </dialog>
+  <dialog id="bilibiliLoginDialog" aria-labelledby="bilibiliLoginDialogTitle">
+    <header><h2 id="bilibiliLoginDialogTitle">哔哩哔哩登录</h2><button id="bilibiliLoginCancelButton" data-close-dialog>取消</button></header>
+    <img id="bilibiliLoginQrImage" alt="登录二维码" hidden>
+    <p id="bilibiliLoginPollStatus"><span></span></p>
+    <button id="bilibiliLoginRefreshButton">刷新二维码</button>
+  </dialog>
+  <dialog id="importDialog" aria-labelledby="importDialogTitle">
+    <header><h2 id="importDialogTitle">导入视频</h2><button data-close-dialog>返回</button></header>
+    <label for="bvidInput">哔哩哔哩视频链接或 BV 号</label>
+    <input id="bvidInput" type="text" autocomplete="off">
+    <div id="importPreview" hidden></div>
+    <div id="importMetadata" hidden>
+      <label for="importTitleInput">歌名</label><input id="importTitleInput">
+      <label for="importArtistInput">歌手</label><input id="importArtistInput">
+    </div>
+    <div id="importOptions" hidden>
+      <label><input id="importWithVideo" type="checkbox" checked>下载视频</label>
+      <label><input id="importPrepareStems" type="checkbox" checked>生成伴奏</label>
+      <label><input id="importEmbeddedLyrics" type="checkbox">视频自带歌词</label>
+    </div>
+    <button id="inspectBvidButton" class="primary">读取视频</button>
+  </dialog>
+  <dialog id="lyricsDialog" aria-labelledby="lyricsDialogTitle">
+    <header><h2 id="lyricsDialogTitle">选择歌词</h2><button data-close-dialog>返回</button></header>
+    <div class="actions"><input id="lyricsSearchInput" aria-label="歌词关键词"><button class="primary" id="lyricsSearchButton">搜索</button></div>
+    <p id="lyricsSearchStatus" role="status"></p><div id="lyricsCandidates"></div>
+    <label for="lyricsManualInput">粘贴带时间的歌词</label>
+    <textarea id="lyricsManualInput" rows="3"></textarea>
+    <small id="lyricsManualStatus"></small>
+    <button id="lyricsManualSaveButton">保存并使用</button>
+    <label for="lyricsProviderJsonInput">粘贴逐字歌词数据</label>
+    <textarea id="lyricsProviderJsonInput" rows="3"></textarea>
+    <small id="lyricsProviderJsonStatus"></small>
+    <button id="lyricsProviderJsonSaveButton">解析并使用</button>
+  </dialog>
+  <dialog id="adjustDialog" aria-labelledby="adjustTitle">
+    <header><h2 id="adjustTitle"></h2><button data-close-dialog>返回</button></header>
+    <div data-adjust="pitch">
+      <p id="pitchReason"></p>
+      <div class="actions"><button id="playerPitchDown">降低</button><output id="pitchLabel"></output><button id="playerPitchUp">升高</button></div>
+    </div>
+    <div data-adjust="tempo">
+      <p id="tempoReason"></p>
+      <div class="actions"><input id="playerTempo" aria-label="速度" type="range" min="80" max="120" value="100" step="5"><output id="tempoLabel">100%</output></div>
+    </div>
+    <div data-adjust="lyrics">
+      <div class="actions">
+        <button id="lyricSlowDownButton">延后</button><output id="lyricOffsetLabel"></output>
+        <button id="lyricSpeedUpButton">提前</button><button id="lyricOffsetResetButton">复原</button>
       </div>
-      <label class="singer-input">
-        <span>谁来唱？</span>
-        <input id="singerNameInput" type="text" maxlength="12" value="本桌" placeholder="输入演唱者昵称">
-      </label>
-      <div class="dialog-actions">
-        <button class="secondary-button" id="openLyricsButton" type="button">查找歌词</button>
-        <button class="secondary-button" id="startSongButton" type="button">打开演唱屏</button>
-        <button class="primary-button" id="confirmAddSongButton" type="button">＋ 加入已点</button>
-      </div>
+      <div class="actions"><button id="playerLyricsButton">显示歌词</button><button id="playerLyricsPicker">选择歌词</button></div>
+    </div>
+    <div data-adjust="volume" class="actions player-volume">
+      <input type="range" aria-label="音量" min="0" max="100" value="82"><output>82%</output>
     </div>
   </dialog>
-
-  <dialog class="join-dialog" id="joinDialog" aria-labelledby="joinDialogTitle">
-    <button class="dialog-close" type="button" data-close-dialog aria-label="关闭">×</button>
-    <div class="join-copy">
-      <span class="section-kicker">手机点歌</span>
-      <h2 id="joinDialogTitle">扫一扫，一起点歌</h2>
-      <p>手机和电视连到同一个 Wi‑Fi，无需安装 APP。</p>
-    </div>
-    <div class="qr-shell join-qr-shell is-unavailable" aria-label="手机点歌二维码">
-      <img class="join-qr-image" width="156" height="156" alt="扫描后打开声屿 KTV 手机点歌页面" hidden>
-      <span class="join-qr-unavailable" aria-hidden="true">等待<br>局域网</span>
-    </div>
-    <strong class="qr-caption">声屿 KTV · 星海 03</strong>
-    <div class="join-url"><span>局域网地址</span><strong>正在检测机顶盒局域网地址…</strong><button type="button" id="copyJoinUrl" disabled>复制</button></div>
-    <small class="join-hint"><i></i> 正在读取当前网络…</small>
+  <dialog id="confirmDialog" aria-labelledby="confirmTitle">
+    <header><h2 id="confirmTitle">请确认</h2></header>
+    <p></p><div class="actions"><button data-close-dialog>取消</button><button id="confirmAction" class="primary">确认</button></div>
   </dialog>
 
-  <dialog class="bilibili-login-dialog" id="bilibiliLoginDialog" aria-labelledby="bilibiliLoginDialogTitle">
-    <button class="dialog-close" type="button" data-close-dialog aria-label="关闭">×</button>
-    <span class="section-kicker">Bilibili 账号授权</span>
-    <h2 id="bilibiliLoginDialogTitle">使用 App 扫码登录</h2>
-    <p>请用已登录的 Bilibili App 扫描并在手机确认。登录只用于请求你账号本来有权访问的音视频档位。</p>
-    <div class="qr-shell bilibili-login-qr-shell" aria-label="Bilibili 登录二维码">
-      <img id="bilibiliLoginQrImage" width="156" height="156" alt="请使用 Bilibili App 扫描此登录二维码" hidden>
-    </div>
-    <div class="bilibili-login-status" id="bilibiliLoginPollStatus" aria-live="polite"><i></i><span>正在生成二维码…</span></div>
-    <small class="bilibili-login-note">二维码和待确认信息只临时保存在本机；关闭或取消后会立即清除。Cookie 不会显示、导出或发送到前端。</small>
-    <div class="dialog-actions">
-      <button class="secondary-button" id="bilibiliLoginCancelButton" type="button">取消</button>
-      <button class="outline-button" id="bilibiliLoginRefreshButton" type="button">换一张二维码</button>
-    </div>
-  </dialog>
-
-  <dialog class="import-dialog" id="importDialog" aria-labelledby="importDialogTitle">
-    <button class="dialog-close" type="button" data-close-dialog aria-label="关闭">×</button>
-    <span class="section-kicker">从 Bilibili 导入</span>
-    <h2 id="importDialogTitle">粘贴视频地址或 BV 号</h2>
-    <p>系统会先读取标题、分 P 和可用 DASH 档位，确认后才进入后台处理。</p>
-    <label class="import-input">
-      <span aria-hidden="true">B</span>
-      <input id="bvidInput" type="text" placeholder="例如：BV1RH4y1h7An">
-    </label>
-    <div class="import-preview" id="importPreview" hidden></div>
-    <div class="import-metadata" id="importMetadata" hidden>
-      <label>
-        <span>歌曲名</span>
-        <input id="importTitleInput" type="text" maxlength="120" placeholder="可修正 B站标题">
-      </label>
-      <label>
-        <span>歌手</span>
-        <input id="importArtistInput" type="text" maxlength="80" placeholder="建议填写，便于匹配歌词">
-      </label>
-    </div>
-    <div class="import-options" id="importOptions" hidden>
-      <label><input id="importWithVideo" type="checkbox" checked><span><strong>缓存视频</strong><small>下载实际 DASH 视频档位</small></span></label>
-      <label><input id="importPrepareStems" type="checkbox" checked><span><strong>生成 KTV 音轨</strong><small>低内存分块提取原唱、伴奏和人声</small></span></label>
-      <label><input id="importEmbeddedLyrics" type="checkbox"><span><strong>视频已有歌词</strong><small>演唱时默认不叠加外部歌词</small></span></label>
-    </div>
-    <div class="dialog-actions">
-      <button class="secondary-button" type="button" data-close-dialog>取消</button>
-      <button class="primary-button" id="inspectBvidButton" type="button">读取片源信息</button>
-    </div>
-  </dialog>
-
-  <dialog class="lyrics-dialog" id="lyricsDialog" aria-labelledby="lyricsDialogTitle">
-    <button class="dialog-close" type="button" data-close-dialog aria-label="关闭">×</button>
-    <span class="section-kicker">外部同步歌词</span>
-    <h2 id="lyricsDialogTitle">为当前歌曲查找歌词</h2>
-    <p>并行搜索 QQ音乐、网易云音乐和 LRCLIB；只有高匹配结果才会标记为推荐。</p>
-    <label class="lyrics-search-input">
-      <span aria-hidden="true">词</span>
-      <input id="lyricsSearchInput" type="search" autocomplete="off" placeholder="歌曲名 歌手">
-      <button id="lyricsSearchButton" type="button">搜索</button>
-    </label>
-    <div class="lyrics-search-status" id="lyricsSearchStatus">
-      <i></i><span>普通歌词按完整行稳定同步；不会估算或伪造逐字进度。</span>
-    </div>
-    <details class="lyrics-manual-import">
-      <summary>粘贴导入同步歌词</summary>
-      <p>支持标准 LRC 或带行级时间标记的歌词。演唱屏会按完整歌词行切换，不会估算逐字节奏。</p>
-      <textarea id="lyricsManualInput" rows="5" spellcheck="false" placeholder="[00:12.30]天青色等烟雨&#10;[00:16.80]而我在等你"></textarea>
-      <div class="lyrics-manual-actions">
-        <small id="lyricsManualStatus">仅使用你有权使用的歌词文件或文本。</small>
-        <button id="lyricsManualSaveButton" type="button">保存并使用</button>
-      </div>
-    </details>
-    <details class="lyrics-manual-import lyrics-provider-import">
-      <summary>导入供应商逐字 JSON</summary>
-      <p>支持 ZEGO <code>getKrcLyricByToken</code> 返回的 <code>lines / words / offset / duration</code> 数据；系统会转换为内部 KRC 时间轴并保存。</p>
-      <textarea id="lyricsProviderJsonInput" rows="5" spellcheck="false" placeholder='{"lines":[{"begin_time":1000,"duration":1200,"words":[{"offset":0,"duration":400,"word":"青"}]}]}'></textarea>
-      <div class="lyrics-manual-actions">
-        <small id="lyricsProviderJsonStatus">仅粘贴供应商 SDK 或 API 已返回的逐字 JSON，不需要手工改成 KRC。</small>
-        <button id="lyricsProviderJsonSaveButton" type="button">解析并使用</button>
-      </div>
-    </details>
-    <div class="lyrics-candidates" id="lyricsCandidates" aria-live="polite"></div>
-  </dialog>
-
-  <section class="karaoke-player" id="karaokePlayer" aria-label="全屏演唱" hidden>
-    <div class="player-backdrop" aria-hidden="true"></div>
-    <video
-      class="player-video"
-      id="playerVideo"
-      poster="https://i1.hdslb.com/bfs/archive/0fcf9090aed9d6b16593c237999bdb1650019091.png"
-      muted
-      playsinline
-      preload="metadata"
-      aria-label="青花瓷 Bilibili 缓存视频"
-    ></video>
-    <audio id="playerOriginalAudio" preload="metadata"></audio>
-    <audio id="playerAccompanimentAudio" preload="metadata"></audio>
-    <div class="player-overlay" aria-hidden="true"></div>
+  <section class="karaoke-player" id="karaokePlayer" aria-label="演唱屏" tabindex="-1" hidden>
+    <video id="playerVideo" muted playsinline preload="auto"></video>
+    <audio id="playerOriginalAudio" preload="auto"></audio>
+    <audio id="playerAccompanimentAudio" preload="auto"></audio>
     <header class="karaoke-topbar">
-      <div class="karaoke-brand">
-        <span class="brand-mark small" aria-hidden="true"><span></span><span></span><span></span></span>
-        <strong>声屿 KTV</strong>
-      </div>
-      <div class="player-song-meta">
-        <span id="playerSingerLabel">正在演唱 · 林一</span>
-        <strong id="playerSongLabel">青花瓷 <i>—</i> 周杰伦</strong>
-      </div>
-      <div class="player-next-meta">
-        <span>下一首</span>
-        <strong>后来 · 周周</strong>
-      </div>
-      <button class="player-lyrics-picker" id="playerLyricsPicker" type="button">选择歌词</button>
-      <button class="player-close" id="closePlayerButton" type="button" aria-label="退出全屏演唱">×</button>
+      <div><strong id="playerSongLabel"></strong><small id="playerSingerLabel"></small></div>
+      <div class="player-next-meta"><small>下一首</small><strong></strong></div>
+      <button id="playerSearch" data-icon="search">搜歌</button>
+      <button id="playerQueue" data-icon="queue">已点</button>
+      <button id="closePlayerButton">返回</button>
     </header>
-
-    <div class="lyrics-stage is-hidden" id="lyricsStage">
-      <div class="pitch-hint"><span>原调</span><i></i><small>伴奏模式</small></div>
-      <p class="lyric-line lyric-previous" id="lyricPrevious"></p>
-      <p class="lyric-line lyric-current" id="lyricCurrent" data-text="">
-        <span></span>
-      </p>
-      <p class="lyric-translation" id="lyricTranslation"></p>
-      <p class="lyric-line lyric-next" id="lyricNext" data-text="">
-        <span></span>
-      </p>
-      <p class="lyric-line lyric-after" id="lyricAfter"></p>
-      <div class="lyrics-unavailable" id="lyricsUnavailable">
-        <strong>当前没有外部歌词</strong>
-        <small>如果视频本身没有歌词，可点击“选择歌词”搜索。</small>
-      </div>
+    <div id="lyricsUnavailable" hidden></div>
+    <div id="lyricsStage">
+      <div id="lyricCountdown" aria-hidden="true"></div>
+      <div id="lyricCurrent" class="lyric"><span></span><i class="lyric-mask"><i class="lyric-fill"></i></i></div>
+      <div id="lyricNext" class="lyric"><span></span><i class="lyric-mask"><i class="lyric-fill"></i></i></div>
     </div>
-
+    <div id="controlHint">按确认键显示控制</div>
     <footer class="karaoke-controls">
-      <div class="player-timeline">
-        <span id="playerElapsed">01:18</span>
-        <div><i id="playerProgress"></i></div>
-        <span id="playerDuration">04:04</span>
-      </div>
-      <div class="control-row">
-        <button type="button" id="playerOriginalButton"><span>原</span><small>原唱</small></button>
-        <button type="button"><span>♭</span><small>降调</small></button>
-        <button type="button"><span>♯</span><small>升调</small></button>
-        <button class="player-main-button" id="playerPlayButton" type="button" aria-label="暂停">Ⅱ</button>
-        <button type="button" id="playerNextButton"><span>↠</span><small>切歌</small></button>
-        <button type="button" id="playerReplayButton"><span>↶</span><small>重唱</small></button>
-        <button type="button" id="playerLyricsButton" aria-pressed="false"><span>词</span><small>歌词</small></button>
-      </div>
-      <div class="player-volume">
-        <span aria-hidden="true">◖</span>
-        <input type="range" min="0" max="100" value="82" aria-label="音乐音量">
-        <output>82</output>
-      </div>
-      <div class="lyric-offset-controls" aria-label="歌词同步微调">
-        <span class="lyric-offset-label">歌词同步 <output id="lyricOffsetLabel">0.0s</output></span>
-        <button type="button" id="lyricSpeedUpButton" title="让外部歌词提前显示"><span>↠</span><small>歌词加速</small></button>
-        <button type="button" id="lyricSlowDownButton" title="让外部歌词延后显示"><span>↞</span><small>歌词减速</small></button>
-        <button type="button" id="lyricOffsetResetButton" title="恢复本首歌曲的歌词同步"><span>↺</span><small>复原</small></button>
+      <div class="timeline"><span id="playerElapsed"></span><div class="track"><i id="playerProgress"></i></div><span id="playerDuration"></span></div>
+      <div class="player-buttons">
+        <button id="playerPlayButton" data-icon="play">播放</button>
+        <button id="playerOriginalButton" data-icon="mic">原唱/伴奏</button>
+        <button id="playerPitchButton" data-icon="pitch">升降调</button>
+        <button id="playerTempoButton" data-icon="speed">速度</button>
+        <button id="playerReplayButton" data-icon="repeat">重唱</button>
+        <button id="playerNextButton" data-icon="next">切歌</button>
+        <button id="playerOffsetButton" data-icon="lyrics">歌词微调</button>
+        <button id="playerVolumeButton" data-icon="volume">音量</button>
       </div>
     </footer>
   </section>
-
-  <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="true"></div>
-
-  <script src="/app.js" defer></script>
+  <div id="nextCard" role="status" hidden><small>下一首</small><strong></strong><span></span></div>
+  <div id="toastRegion" role="status" hidden></div>
+  <script>
+    // Keep this loader ES5 so even an unsupported WebView can explain the failure.
+    (function () {
+      function message(text) {
+        document.body.innerHTML = '<main style="padding:32px;font:18px/1.7 sans-serif;color:var(--text);background:var(--bg)">声屿 KTV<br>' + text + '</main>';
+      }
+      function parses(source) {
+        try { new Function(source); return true; } catch (error) { return false; }
+      }
+      var chromium = /(?:Chrome|Chromium)\/(\d+)/.exec(navigator.userAgent);
+      if ((chromium && Number(chromium[1]) < 58) || !window.CSS || !CSS.supports("display", "grid") ||
+          !window.fetch || !window.URLSearchParams || !Object.entries || !parses("async function f() {}")) {
+        message("当前浏览器版本过低，请升级到 Chrome 58 或更高版本，或更新 Android 系统 WebView。");
+        return;
+      }
+      var modern = parses("try { const a = {...{x: 1_000}}; return a?.x ?? 0; } catch {}");
+      var suffix = modern ? ".js" : ".legacy.js";
+      var scripts = ["/compat.js", "/player-engine" + suffix, "/app" + suffix];
+      function next() {
+        if (!scripts.length) return;
+        var script = document.createElement("script");
+        script.src = scripts.shift();
+        script.onload = next;
+        script.onerror = function () { message("播放器文件加载失败，请刷新页面或更新声屿 KTV。"); };
+        document.head.appendChild(script);
+      }
+      next();
+    }());
+  </script>
 </body>
 </html>

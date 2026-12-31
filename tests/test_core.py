@@ -50,6 +50,7 @@ from ktv_lab.separation import (
     _blend,
     _chunk_starts,
 )
+import ktv_lab.webapp as webapp_module
 from ktv_lab.webapp import (
     DemoState,
     KtvRequestHandler,
@@ -775,6 +776,39 @@ class ChunkingTests(unittest.TestCase):
 
 
 class WebPrototypeStateTests(unittest.TestCase):
+    def sample_state(self) -> DemoState:
+        return DemoState(songs=[{"id": "song-qhc"}, {"id": "song-hl"}])
+
+    def test_empty_catalog_has_no_samples(self) -> None:
+        self.assertEqual(DemoState().snapshot()["songs"], [])
+
+    def test_bootstrap_serves_singing_history_from_one_room_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "library.sqlite3"
+            store = LibraryStore(database)
+            actor = store.create_session("03", role="host")["id"]
+            store.control_room_player(
+                "03", action="play", payload={"songId": "a", "singer": "甲"},
+                actor_session_id=actor, expected_revision=0, command_id="start-001",
+            )
+            store.enqueue_room_song(
+                "03", song_id="b", singer="乙", requested_by_session_id=actor,
+                expected_revision=1, command_id="enqueue-001",
+            )
+            handler = object.__new__(KtvRequestHandler)
+            handler.state = DemoState()
+            handler.store = LibraryStore(database)
+            session = {"id": actor, "role": "host"}
+            with patch.object(handler, "_storage_summary", return_value={}), patch.object(
+                handler.store, "room_snapshot", wraps=handler.store.room_snapshot
+            ) as snapshot:
+                payload = handler._bootstrap_payload(session)
+                snapshot.assert_called_once_with("03", viewer_session_id=actor)
+            self.assertEqual(payload["ranking"], [{"songId": "a", "count": 1}])
+            self.assertEqual(payload["history"][0]["singer"], "甲")
+            self.assertTrue(payload["queue"][0]["isOwn"])
+            self.assertFalse(handler.state.queue[0]["isOwn"])
+
     def test_storage_summary_uses_actual_library_files_and_disk_usage(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             library = Path(temporary) / "library"
@@ -797,6 +831,21 @@ class WebPrototypeStateTests(unittest.TestCase):
         self.assertEqual(summary["libraryOtherBytes"], 2)
         self.assertEqual(summary["libraryBytes"], 22)
         self.assertEqual(summary["cachedSongCount"], 1)
+
+    def test_qr_address_prefers_the_adapter_with_a_router(self) -> None:
+        routes = webapp_module._parse_default_routes(
+            "  0.0.0.0  0.0.0.0  198.18.0.2  198.18.0.1  0\n"
+            "  0.0.0.0  0.0.0.0  192.168.2.1  192.168.2.237  35\n"
+        )
+        self.assertEqual(routes, ("198.18.0.1", "192.168.2.237"))
+        addresses = frozenset(
+            {"127.0.0.1", "192.168.126.1", "192.168.2.237", "192.168.70.1", "198.18.0.1"}
+        )
+        with (
+            patch.object(webapp_module, "_local_ipv4_addresses", return_value=addresses),
+            patch.object(webapp_module, "_default_route_ipv4", return_value=routes),
+        ):
+            self.assertEqual(_detect_lan_ipv4(), "192.168.2.237")
 
     def test_lan_address_detection_ignores_loopback_and_link_local(self) -> None:
         with patch(
@@ -864,7 +913,7 @@ class WebPrototypeStateTests(unittest.TestCase):
             KtvRequestHandler._require_room_session(object(), "another-room")
 
     def test_queue_add_prioritize_and_remove(self) -> None:
-        state = DemoState(queue=[])
+        state = self.sample_state()
         first = state.add_to_queue("song-qhc", "林一")
         second = state.add_to_queue("song-hl", "周周")
         self.assertEqual(
@@ -883,7 +932,7 @@ class WebPrototypeStateTests(unittest.TestCase):
         self.assertEqual(len(state.snapshot()["queue"]), 1)
 
     def test_player_mode_is_validated(self) -> None:
-        state = DemoState()
+        state = self.sample_state()
         self.assertEqual(
             state.control_player("play", {})["status"],
             "playing",
@@ -907,7 +956,7 @@ class WebPrototypeStateTests(unittest.TestCase):
             state.control_player("mode", {"mode": "unexpected"})
 
     def test_switching_to_a_queued_song_consumes_only_that_entry(self) -> None:
-        state = DemoState(queue=[])
+        state = self.sample_state()
         first = state.add_to_queue("song-qhc", "林一")
         second = state.add_to_queue("song-hl", "周周")
 
@@ -952,7 +1001,7 @@ class WebPrototypeStateTests(unittest.TestCase):
         self.assertEqual(state.snapshot()["queue"], [])
 
     def test_deleting_song_removes_pending_orders_but_protects_current(self) -> None:
-        state = DemoState(queue=[])
+        state = self.sample_state()
         removed_queue_item = state.add_to_queue("song-qhc", "林一")
         kept_queue_item = state.add_to_queue("song-hl", "周周")
 
@@ -1120,6 +1169,64 @@ class PersistedRoomStateTests(unittest.TestCase):
             self.assertTrue(
                 any(item["status"] == "singing" for item in player["snapshot"]["history"])
             )
+
+    def test_sung_history_counts_starts_not_commands_or_cancellations(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "library.sqlite3"
+            store = LibraryStore(database)
+            actor = store.create_session("03", role="host")["id"]
+            entry = store.enqueue_room_song(
+                "03", song_id="ignored", singer="客人", requested_by_session_id=actor,
+                expected_revision=0, command_id="history-add-0001",
+            )
+            store.remove_room_queue_entry(
+                "03", entry["item"]["id"], actor_session_id=actor, can_manage=True,
+                expected_revision=entry["revision"], command_id="history-remove-0001",
+            )
+
+            def command(action, **fields):
+                revision = store.room_snapshot("03")["revision"]
+                params = dict(
+                    action=action, payload=fields, actor_session_id=actor,
+                    expected_revision=revision, command_id=f"history-command-{revision}",
+                )
+                result = store.control_room_player("03", **params)
+                self.assertEqual(store.control_room_player("03", **params),
+                                 {**result, "replayed": True})
+                return result
+
+            command("play", songId="a", singer="甲")
+            command("pause")
+            command("play", songId="a")
+            command("replay")
+            command("next", songId="b", ended=True)
+            command("next", songId="a", singer="乙")
+            command("finish", songId="a")
+            restored = LibraryStore(database).room_snapshot("03")
+            self.assertEqual(restored["ranking"], [
+                {"songId": "a", "count": 2}, {"songId": "b", "count": 1},
+            ])
+            self.assertEqual([row["status"] for row in restored["history"]],
+                             ["finished", "played", "finished"])
+            self.assertEqual(restored["history"][0]["singer"], "乙")
+            self.assertEqual(restored["queue"], [])
+            self.assertEqual(restored["player"]["status"], "paused")
+            self.assertEqual(store.room_snapshot("04")["ranking"], [])
+            for _ in range(31):
+                command("next", songId="b")
+            snapshot = store.room_snapshot("03")
+            self.assertEqual(len(snapshot["history"]), 30)
+            self.assertEqual(snapshot["ranking"][0], {"songId": "b", "count": 32})
+            # A late end event for a different performance of the same song
+            # must not finish the current one. A remote stop isn't a full play.
+            with self.assertRaises(ValueError):
+                command("finish", songId="b", queueItemId="previous-performance")
+            with self.assertRaises(ValueError):
+                command("next", songId="a", ended=True, fromQueueItemId="previous-performance")
+            stopped = command("stop", songId="b", queueItemId=snapshot["player"]["queueItemId"])
+            self.assertEqual(stopped["snapshot"]["history"][0]["status"], "played")
+            self.assertEqual(stopped["snapshot"]["player"]["songId"], "")
+            self.assertEqual(stopped["snapshot"]["ranking"], snapshot["ranking"])
 
     def test_join_tokens_are_hashed_rotatable_and_event_backed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

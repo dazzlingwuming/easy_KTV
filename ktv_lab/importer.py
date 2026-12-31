@@ -32,6 +32,7 @@ from .bilibili import (
 )
 from .catalog import LibraryStore
 from .library_portability import (
+    attach_automatic_lyrics,
     PORTABLE_FORMAT_VERSION,
     ensure_portable_cover,
 )
@@ -110,8 +111,10 @@ class ImportManager:
         assets_root: Path | None = None,
         resume_pending: bool = True,
         allow_unavailable: bool = False,
+        auto_lyrics: bool = False,
     ) -> None:
         self.store = store
+        self.auto_lyrics = auto_lyrics
         self.media_root = media_root.resolve()
         self.allow_unavailable = allow_unavailable
         if self.media_root.exists() or not allow_unavailable:
@@ -759,6 +762,15 @@ class ImportManager:
             return "validation"
         return "pipeline"
 
+    def _attach_lyrics(self, song_id: str) -> None:
+        """The song is already playable, so a lyric failure is never an error."""
+        if not self.auto_lyrics:
+            return
+        try:
+            attach_automatic_lyrics(self.store, self.media_root, song_id)
+        except Exception as exc:  # noqa: BLE001 - providers fail in many ways
+            print(f"[lyrics] automatic match skipped: {exc}")
+
     def _run(
         self,
         job_id: str,
@@ -1128,6 +1140,7 @@ class ImportManager:
                     ).replace("\\", "/"),
                 },
             )
+            self._attach_lyrics(song_id)
         except ImportCancelled as exc:
             if build_id:
                 self.store.fail_media_build(build_id, str(exc))

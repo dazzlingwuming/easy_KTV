@@ -12,7 +12,7 @@ $repoRoot = (Resolve-Path (Join-Path $androidRoot "..")).Path
 $adb = Join-Path $repoRoot ".android-sdk\platform-tools\adb.exe"
 $appApk = Join-Path (
     $androidRoot
-) "app\build\outputs\apk\debug\easy-ktv-android16-arm64-v8a-v0.8.4-debug.apk"
+) "app\build\outputs\apk\debug\easy-ktv-android16-arm64-v8a-v0.9.0-debug.apk"
 $benchmarkApk = Join-Path (
     $androidRoot
 ) "app\build\outputs\apk\androidTest\debug\app-debug-androidTest.apk"
@@ -34,7 +34,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if (-not $SkipInstall) {
-    Write-Host "Installing Easy KTV 0.8.3 and its separate benchmark package..."
+    Write-Host "Installing Easy KTV 0.9.0 and its separate benchmark package..."
     & $adb @deviceArgs install -r $appApk
     if ($LASTEXITCODE -ne 0) {
         throw "Easy KTV APK installation failed"

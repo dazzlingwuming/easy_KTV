@@ -24,6 +24,7 @@ LRCLIB_SEARCH_API = "https://lrclib.net/api/search"
 LYRIC_TIMEOUT_SECONDS = 12.0
 SEARCH_CACHE_SECONDS = 10 * 60
 AUTO_MATCH_THRESHOLD = 0.88
+AUTO_MATCH_DURATION_SECONDS = 8.0
 VERSION_MARKER = re.compile(
     r"(?:\blive\b|\bdj\b|\bremix\b|\bcover\b|现场|演唱会|翻唱|"
     r"伴奏|纯音乐|加速|慢速|倍速|片段|串烧)",
@@ -1097,3 +1098,31 @@ def search_lyrics(
         while len(_CACHE) > 40:
             _CACHE.pop(next(iter(_CACHE)))
     return result
+
+
+def automatic_match(
+    result: LyricSearchResult,
+    *,
+    duration: float = 0.0,
+) -> LyricCandidate | None:
+    """Pick lyrics that are safe to apply without asking.
+
+    A wrong lyric is worse than none, so a candidate must pass the normal match
+    threshold and, when both lengths are known, belong to the same recording.
+    """
+    matches = [
+        item
+        for item in result.candidates
+        if item.match_score >= AUTO_MATCH_THRESHOLD
+        and parse_lrc(item.lyric)
+        and (
+            duration <= 0
+            or item.duration <= 0
+            or abs(item.duration - duration) <= AUTO_MATCH_DURATION_SECONDS
+        )
+    ]
+    return max(
+        matches,
+        key=lambda item: (bool(parse_word_lrc(item.lyric)), item.match_score),
+        default=None,
+    )

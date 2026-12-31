@@ -1,4 +1,6 @@
 <resources>
-    <color name="ktv_background">#060D17</color>
+    <color name="ktv_background">#F3F8F6</color>
+    <color name="ktv_text">#15302C</color>
+    <color name="ktv_video_background">#060D17</color>
     <color name="ktv_accent">#78A7FF</color>
 </resources>

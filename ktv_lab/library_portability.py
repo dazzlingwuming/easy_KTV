@@ -23,7 +23,7 @@ from .audio import (
 )
 from .bilibili import REQUEST_HEADERS, build_url_opener
 from .catalog import LibraryStore
-from .lyrics import LyricCandidate
+from .lyrics import LyricCandidate, automatic_match, search_lyrics
 
 
 PORTABLE_FORMAT_VERSION = 4
@@ -300,6 +300,40 @@ def write_lyrics_sidecar(
                 # rows.  The portable sidecar and manifest remain sufficient.
                 pass
     return True
+
+
+def attach_automatic_lyrics(
+    store: LibraryStore,
+    media_root: Path,
+    song_id: str,
+) -> dict[str, Any] | None:
+    """Give a song without lyrics a confident match. Never replaces a choice."""
+    song = store.get_song(song_id)
+    if song is None or song.get("hasEmbeddedLyrics"):
+        return None
+    existing = store.get_lyrics(song_id)
+    if existing is not None:
+        return existing
+    title = str(song.get("title") or "")
+    artist = str(song.get("artist") or "")
+    if not title or not artist:
+        return None
+    duration = float(song.get("durationSeconds") or 0)
+    result = search_lyrics(
+        f"{title} {artist}"[:120],
+        title=title,
+        artist=artist,
+        duration=duration,
+    )
+    candidate = automatic_match(result, duration=duration)
+    if candidate is None or not write_lyrics_sidecar(
+        media_root,
+        song_id,
+        candidate.public_dict(),
+        store=store,
+    ):
+        return None
+    return store.save_lyrics(song_id, candidate)
 
 
 def _candidate_from_sidecar(path: Path) -> LyricCandidate | None:

@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -59,6 +60,7 @@ from .lyrics import (
     zego_word_payload_to_krc,
 )
 from .library_portability import (
+    attach_automatic_lyrics,
     migrate_portable_library,
     reindex_portable_library,
     write_lyrics_sidecar,
@@ -250,6 +252,38 @@ def _local_ipv4_addresses() -> frozenset[str]:
     return frozenset(addresses)
 
 
+def _parse_default_routes(text: str) -> tuple[str, ...]:
+    """Interface addresses of ``route print`` default routes, best metric first."""
+    routes: list[tuple[int, str]] = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and fields[:2] == ["0.0.0.0", "0.0.0.0"]:
+            if fields[4].isdigit():
+                routes.append((int(fields[4]), fields[3]))
+    return tuple(address for _, address in sorted(routes))
+
+
+def _default_route_ipv4() -> tuple[str, ...]:
+    """Addresses of adapters that really lead to a router.
+
+    Virtual adapters (VMware, Hyper-V, WSL) have private addresses as well, but
+    no default gateway, so phones could never open a QR code pointing at them.
+    """
+    if os.name != "nt":
+        return ()
+    try:
+        completed = subprocess.run(
+            ["route", "print", "-4", "0.0.0.0"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    return _parse_default_routes(completed.stdout.decode("ascii", "ignore"))
+
+
 def _detect_lan_ipv4() -> str | None:
     """Return a likely Wi-Fi/Ethernet IPv4 address for a local QR code."""
     candidates = {
@@ -266,164 +300,29 @@ def _detect_lan_ipv4() -> str | None:
     if not private:
         return None
 
-    def priority(address: str) -> tuple[int, str]:
+    def priority(address: str) -> tuple[int, int, str]:
         value = ipaddress.ip_address(address)
         normal_private = (
             value in ipaddress.ip_network("10.0.0.0/8")
             or value in ipaddress.ip_network("172.16.0.0/12")
             or value in ipaddress.ip_network("192.168.0.0/16")
         )
-        return (0 if normal_private else 1, address)
+        # Proxy tunnels own a default route too, but use non-LAN ranges such as
+        # 198.18.0.0/15, so a normal private range still has to come first.
+        routed = routes.index(address) if address in routes else len(routes)
+        return (0 if normal_private else 1, routed, address)
 
+    routes = _default_route_ipv4()
     return sorted(private, key=priority)[0]
-
-
-SONG_SEED: tuple[dict[str, Any], ...] = (
-    {
-        "id": "song-qhc",
-        "title": "青花瓷",
-        "artist": "周杰伦",
-        "duration": "04:04",
-        "durationSeconds": 244,
-        "ready": True,
-        "bvid": "BV1RH4y1h7An",
-        "coverUrl": (
-            "https://i1.hdslb.com/bfs/archive/"
-            "0fcf9090aed9d6b16593c237999bdb1650019091.png"
-        ),
-        "sourceOwner": "账号已注销",
-        "quality": "1080P · 222 kbps",
-    },
-    {
-        "id": "song-hl",
-        "title": "后来",
-        "artist": "刘若英",
-        "duration": "05:41",
-        "durationSeconds": 341,
-        "ready": True,
-        "bvid": "BV1zV411x7BH",
-        "coverUrl": (
-            "https://i2.hdslb.com/bfs/archive/"
-            "4bd2d4cc597f5820378b757781680dc2e5496957.jpg"
-        ),
-    },
-    {
-        "id": "song-hktk",
-        "title": "海阔天空",
-        "artist": "BEYOND",
-        "duration": "05:24",
-        "durationSeconds": 324,
-        "ready": True,
-        "bvid": "BV1Px411G7k4",
-        "coverUrl": (
-            "https://i0.hdslb.com/bfs/archive/"
-            "54c698749177f29792798eadea2afcbbdfb9e64f.jpg"
-        ),
-    },
-    {
-        "id": "song-xy",
-        "title": "小幸运",
-        "artist": "田馥甄",
-        "duration": "04:36",
-        "durationSeconds": 276,
-        "ready": True,
-        "bvid": "BV1QL4y1t7z4",
-        "coverUrl": (
-            "https://i0.hdslb.com/bfs/archive/"
-            "fee1f0abfac2ad76b39e04d5ea9f852870b0baa3.jpg"
-        ),
-    },
-    {
-        "id": "song-r",
-        "title": "如愿",
-        "artist": "王菲",
-        "duration": "04:25",
-        "durationSeconds": 265,
-        "ready": True,
-    },
-    {
-        "id": "song-gj",
-        "title": "告白气球",
-        "artist": "周杰伦",
-        "duration": "03:35",
-        "durationSeconds": 215,
-        "ready": True,
-    },
-    {
-        "id": "song-nx",
-        "title": "年少有为",
-        "artist": "李荣浩",
-        "duration": "04:39",
-        "durationSeconds": 279,
-        "ready": False,
-    },
-    {
-        "id": "song-wm",
-        "title": "屋顶",
-        "artist": "周杰伦 / 温岚",
-        "duration": "05:17",
-        "durationSeconds": 317,
-        "ready": True,
-    },
-    {
-        "id": "song-nmd",
-        "title": "你最珍贵",
-        "artist": "张学友 / 高慧君",
-        "duration": "04:49",
-        "durationSeconds": 289,
-        "ready": True,
-    },
-    {
-        "id": "song-hry",
-        "title": "红日",
-        "artist": "李克勤",
-        "duration": "04:51",
-        "durationSeconds": 291,
-        "ready": True,
-    },
-    {
-        "id": "song-gyg",
-        "title": "光阴的故事",
-        "artist": "罗大佑",
-        "duration": "03:55",
-        "durationSeconds": 235,
-        "ready": False,
-    },
-    {
-        "id": "song-xdh",
-        "title": "相爱很难",
-        "artist": "张学友 / 梅艳芳",
-        "duration": "03:44",
-        "durationSeconds": 224,
-        "ready": True,
-    },
-)
-
-
-QUEUE_SEED: tuple[dict[str, str], ...] = ()
-
-
-TASK_SEED: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass
 class DemoState:
-    """Thread-safe state for the UI prototype.
+    """Thread-safe in-memory mirror of the local catalog and room."""
 
-    The production design replaces this in-memory store with SQLite plus an
-    event log. Keeping the preview state here makes the prototype runnable
-    without adding framework or database dependencies to the audio lab.
-    """
-
-    songs: list[dict[str, Any]] = field(
-        default_factory=lambda: [dict(item) for item in SONG_SEED]
-    )
-    queue: list[dict[str, Any]] = field(
-        default_factory=lambda: [dict(item) for item in QUEUE_SEED]
-    )
-    tasks: list[dict[str, Any]] = field(
-        default_factory=lambda: [dict(item) for item in TASK_SEED]
-    )
+    songs: list[dict[str, Any]] = field(default_factory=list)
+    queue: list[dict[str, Any]] = field(default_factory=list)
+    tasks: list[dict[str, Any]] = field(default_factory=list)
     player: dict[str, Any] = field(
         default_factory=lambda: {
             "status": "paused",
@@ -431,7 +330,7 @@ class DemoState:
             "queueItemId": "",
             "singer": "",
             "mode": "accompaniment",
-            "positionSeconds": 78,
+            "positionSeconds": 0,
             "pitch": 0,
             "tempo": 1.0,
             "musicVolume": 82,
@@ -741,37 +640,18 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
         self._cached_session: dict[str, Any] | None = None
         super().__init__(*args, directory=str(WEB_ROOT), **kwargs)
 
-    def _refresh_persistent_state(self) -> None:
+    def _refresh_persistent_state(
+        self, room_snapshot: dict[str, Any] | None = None
+    ) -> None:
         stored_songs = self.store.list_songs()
         stored_tasks = self.store.list_jobs()
-        stored_song_ids = {str(song["id"]) for song in stored_songs}
-        stored_task_ids = {str(task["id"]) for task in stored_tasks}
-        seed_song_ids = {str(song["id"]) for song in SONG_SEED}
+        if room_snapshot is None:
+            room_snapshot = self.store.room_snapshot(DEFAULT_ROOM_ID)
         with self.state._lock:
-            # ``merge_*`` is intentionally additive for the offline demo.  A
-            # deleted persistent catalog item, however, must not reappear on
-            # the next bootstrap because an old in-process preview cache kept
-            # a copy of it.
-            self.state.songs[:] = [
-                item
-                for item in self.state.songs
-                if str(item.get("id") or "") in seed_song_ids
-                or str(item.get("id") or "") in stored_song_ids
-            ]
-            self.state.tasks[:] = [
-                item
-                for item in self.state.tasks
-                if not str(item.get("id") or "").startswith("job-")
-                or str(item.get("id") or "") in stored_task_ids
-            ]
-        self.state.merge_songs(stored_songs)
-        self.state.merge_tasks(stored_tasks)
-        room_snapshot = self.store.room_snapshot(DEFAULT_ROOM_ID)
-        with self.state._lock:
-            # DemoState remains useful to old unit tests and for seeded preview
-            # songs, but the running web service treats SQLite as the source of
-            # truth for room queue/player state.
-            self.state.queue = [dict(item) for item in room_snapshot["queue"]]
+            self.state.songs = stored_songs
+            self.state.tasks = stored_tasks
+            # The shared mirror must never inherit a viewer's ownership flags.
+            self.state.queue = [dict(item, isOwn=False) for item in room_snapshot["queue"]]
             self.state.player = dict(room_snapshot["player"])
 
     @staticmethod
@@ -802,6 +682,19 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
             self._cached_session = session
         return session
 
+    def _same_site_attribute(self) -> str:
+        """Old Android WebViews hide SameSite cookies from CookieManager.
+
+        The native player reads the session through CookieManager, so without
+        this exception every media request from Android 8 boxes is a 401.  It
+        only applies to the app's own local page, never to LAN phones.
+        """
+        agent = self.headers.get("User-Agent", "")
+        version = re.search(r"; wv\).*Chrome/(\d+)", agent)
+        if version and int(version.group(1)) < 80 and self._is_local_host_client():
+            return ""
+        return "; SameSite=Lax"
+
     def _queue_session_cookie(
         self,
         token: str,
@@ -813,7 +706,7 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
             return
         self._pending_cookies.append(
             f"{ROOM_SESSION_COOKIE}={safe_token}; Path=/; Max-Age={max(1, int(max_age))}; "
-            "HttpOnly; SameSite=Lax"
+            "HttpOnly" + self._same_site_attribute()
         )
 
     def _is_local_host_client(self) -> bool:
@@ -897,11 +790,13 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
         *,
         room_id: str = DEFAULT_ROOM_ID,
     ) -> dict[str, Any]:
-        self._refresh_persistent_state()
         room_snapshot = self.store.room_snapshot(
             room_id,
             viewer_session_id=session["id"],
         )
+        # The room query also aggregates the full singing history. Reuse it
+        # instead of computing the same ranking twice on each client poll.
+        self._refresh_persistent_state(room_snapshot)
         with self.state._lock:
             songs = [dict(item) for item in self.state.songs]
             tasks = [dict(item) for item in self.state.tasks]
@@ -968,6 +863,7 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
                     "room": snapshot.get("room"),
                     "queue": snapshot.get("queue", []),
                     "history": snapshot.get("history", []),
+                    "ranking": snapshot.get("ranking", []),
                     "player": snapshot.get("player", {}),
                     "revision": snapshot.get(
                         "revision",
@@ -997,13 +893,7 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
         normalized_song_id = str(song_id or "").strip()
         if not normalized_song_id:
             raise ValueError("songId 不能为空")
-        self._refresh_persistent_state()
-        with self.state._lock:
-            exists = any(
-                str(song.get("id") or "") == normalized_song_id
-                for song in self.state.songs
-            )
-        if not exists:
+        if self.store.get_song(normalized_song_id) is None:
             raise ValueError("songId 不在当前曲库中")
         return normalized_song_id
 
@@ -1611,7 +1501,7 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
                 return
             media_path = Path(self.translate_path(self.path))
             if not media_path.is_file():
-                self.send_error(HTTPStatus.NOT_FOUND, "媒体尚未缓存")
+                self.send_error(HTTPStatus.NOT_FOUND)
                 return
             self._send_media_file(media_path)
             return
@@ -1632,7 +1522,7 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
                 return
             media_path = Path(self.translate_path(self.path))
             if not media_path.is_file():
-                self.send_error(HTTPStatus.NOT_FOUND, "媒体尚未缓存")
+                self.send_error(HTTPStatus.NOT_FOUND)
                 return
             self._send_media_file(media_path, head_only=True)
             return
@@ -1916,6 +1806,22 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
                 selected = self.store.save_lyrics(song_id, candidate)
                 self._send_json({"lyrics": selected})
                 return
+            automatic_match = re.fullmatch(
+                r"/api/songs/([^/]+)/lyrics/auto",
+                parsed.path,
+            )
+            if automatic_match:
+                self._require_room_session(
+                    DEFAULT_ROOM_ID,
+                    roles={"host"},
+                )
+                selected = attach_automatic_lyrics(
+                    self.store,
+                    MEDIA_ROOT,
+                    urllib.parse.unquote(automatic_match.group(1)),
+                )
+                self._send_json({"lyrics": selected})
+                return
             lyric_match = re.fullmatch(
                 r"/api/songs/([^/]+)/lyrics",
                 parsed.path,
@@ -2146,11 +2052,11 @@ class KtvRequestHandler(SimpleHTTPRequestHandler):
                     deleted = self.store.delete_song(song_id)
                     if deleted is None:
                         raise KeyError(f"曲库中不存在歌曲：{song_id}")
-                self._refresh_persistent_state()
                 snapshot = self.store.room_snapshot(
                     DEFAULT_ROOM_ID,
                     viewer_session_id=session["id"],
                 )
+                self._refresh_persistent_state(snapshot)
                 self._send_json(
                     {
                         "song": deleted,
@@ -2310,6 +2216,7 @@ def serve_web(
         cookie_file=DEFAULT_COOKIE_FILE,
         allow_unavailable=os.environ.get("KTV_ANDROID_RUNTIME") == "1",
         resume_pending=MEDIA_ROOT.is_dir(),
+        auto_lyrics=True,
     )
     state.merge_songs(store.list_songs())
     state.merge_tasks(store.list_jobs())

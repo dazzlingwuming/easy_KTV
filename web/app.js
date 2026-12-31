@@ -4,549 +4,11 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
-  const TV_FOCUS_SELECTOR = [
-    "button:not([disabled])",
-    "a[href]",
-    "input:not([disabled])",
-    "select:not([disabled])",
-    "textarea:not([disabled])",
-    '[tabindex]:not([tabindex="-1"])'
-  ].join(",");
-  const TV_DIRECTION_KEYS = {
-    ArrowUp: "up",
-    ArrowDown: "down",
-    ArrowLeft: "left",
-    ArrowRight: "right"
-  };
-  const TV_DIRECTION_KEY_CODES = {
-    19: "up",
-    20: "down",
-    21: "left",
-    22: "right"
-  };
-  const dialogReturnFocus = new WeakMap();
-  let tvRemoteNavigationEnabled = false;
-
-  function isRenderedFocusable(element) {
-    if (!(element instanceof HTMLElement)) return false;
-    if (element.matches(":disabled") || element.tabIndex < 0) return false;
-    if (element.closest("[hidden], [inert], [aria-hidden=\"true\"]")) return false;
-    const style = window.getComputedStyle(element);
-    if (style.display === "none" || style.visibility === "hidden") return false;
-    return element.getClientRects().length > 0;
-  }
-
-  function tvFocusables(root = document) {
-    const elements = [];
-    if (root instanceof HTMLElement && root.matches(TV_FOCUS_SELECTOR)) {
-      elements.push(root);
-    }
-    elements.push(...$$(TV_FOCUS_SELECTOR, root));
-    return [...new Set(elements)].filter(isRenderedFocusable);
-  }
-
-  function focusRect(element) {
-    const rect = element.getBoundingClientRect();
-    return {
-      left: rect.left,
-      right: rect.right,
-      top: rect.top,
-      bottom: rect.bottom,
-      width: rect.width,
-      height: rect.height,
-      centerX: rect.left + rect.width / 2,
-      centerY: rect.top + rect.height / 2
-    };
-  }
-
-  function directionalScore(origin, candidate, direction) {
-    const from = focusRect(origin);
-    const to = focusRect(candidate);
-    const epsilon = 3;
-    let primary;
-    let crossGap;
-    let centerGap;
-    if (direction === "right") {
-      if (to.centerX <= from.centerX + epsilon) return null;
-      primary = Math.max(0, to.left - from.right);
-      crossGap = Math.max(0, to.top - from.bottom, from.top - to.bottom);
-      centerGap = Math.abs(to.centerY - from.centerY);
-    } else if (direction === "left") {
-      if (to.centerX >= from.centerX - epsilon) return null;
-      primary = Math.max(0, from.left - to.right);
-      crossGap = Math.max(0, to.top - from.bottom, from.top - to.bottom);
-      centerGap = Math.abs(to.centerY - from.centerY);
-    } else if (direction === "down") {
-      if (to.centerY <= from.centerY + epsilon) return null;
-      primary = Math.max(0, to.top - from.bottom);
-      crossGap = Math.max(0, to.left - from.right, from.left - to.right);
-      centerGap = Math.abs(to.centerX - from.centerX);
-    } else {
-      if (to.centerY >= from.centerY - epsilon) return null;
-      primary = Math.max(0, from.top - to.bottom);
-      crossGap = Math.max(0, to.left - from.right, from.left - to.right);
-      centerGap = Math.abs(to.centerX - from.centerX);
-    }
-    // Strongly prefer an item which overlaps on the perpendicular axis. This
-    // prevents a left-column D-pad press from skipping the centre pane and
-    // landing on the far-right queue merely because both controls share Y.
-    return primary * 3 + crossGap * 6 + centerGap * 0.22;
-  }
-
-  function nearestDirectional(origin, candidates, direction) {
-    return candidates
-      .filter((candidate) => candidate !== origin)
-      .map((candidate) => ({
-        candidate,
-        score: directionalScore(origin, candidate, direction)
-      }))
-      .filter((item) => item.score !== null)
-      .sort((left, right) => left.score - right.score)[0]?.candidate || null;
-  }
-
-  function overlapsPerpendicularAxis(origin, candidate, direction) {
-    const from = focusRect(origin);
-    const to = focusRect(candidate);
-    const tolerance = 18;
-    if (direction === "left" || direction === "right") {
-      return to.bottom >= from.top - tolerance
-        && to.top <= from.bottom + tolerance;
-    }
-    return to.right >= from.left - tolerance
-      && to.left <= from.right + tolerance;
-  }
-
-  function nearestEntry(origin, candidates) {
-    const from = focusRect(origin);
-    return candidates
-      .map((candidate) => {
-        const to = focusRect(candidate);
-        return {
-          candidate,
-          score: Math.abs(to.centerY - from.centerY) * 2
-            + Math.max(0, to.left - from.right) * 0.3
-        };
-      })
-      .sort((left, right) => left.score - right.score)[0]?.candidate || null;
-  }
-
-  function scrollFocusedElementIntoView(element) {
-    if (!(element instanceof HTMLElement)) return;
-    // Walk only the element's actual scroll containers. Android 10 WebView's
-    // scrollIntoView also shifts the document viewport for a nested sidebar,
-    // which drags the unrelated centre and queue columns off-screen.
-    // A safety inset keeps the TV focus ring fully visible, and synchronous
-    // offsets keep held D-pad input responsive.
-    let parent = element.parentElement;
-    while (parent && parent !== document.body) {
-      const vertical = parent.scrollHeight > parent.clientHeight + 1;
-      const horizontal = parent.scrollWidth > parent.clientWidth + 1;
-      if (vertical || horizontal) {
-        const target = element.getBoundingClientRect();
-        const viewport = parent.getBoundingClientRect();
-        const margin = Math.min(36, Math.max(12, viewport.height * 0.08));
-        let top = 0;
-        let left = 0;
-        if (vertical && target.top < viewport.top + margin) {
-          top = target.top - viewport.top - margin;
-        } else if (vertical && target.bottom > viewport.bottom - margin) {
-          top = target.bottom - viewport.bottom + margin;
-        }
-        if (horizontal && target.left < viewport.left + margin) {
-          left = target.left - viewport.left - margin;
-        } else if (horizontal && target.right > viewport.right - margin) {
-          left = target.right - viewport.right + margin;
-        }
-        // Android 10 WebView only applies part of the object-form scrollBy
-        // request in some nested flex scrollers. Direct numeric offsets are
-        // synchronous and supported by every WebView version we target.
-        if (top) parent.scrollTop += top;
-        if (left) parent.scrollLeft += left;
-      }
-      parent = parent.parentElement;
-    }
-  }
-
-  function focusWithRemote(element) {
-    if (!isRenderedFocusable(element)) return false;
-    $$(".is-remote-focused").forEach((item) => {
-      item.classList.remove("is-remote-focused");
-    });
-    element.classList.add("is-remote-focused");
-    element.focus({ preventScroll: true });
-    scrollFocusedElementIntoView(element);
-    window.requestAnimationFrame(() => scrollFocusedElementIntoView(element));
-    return true;
-  }
-
-  function focusRegion(element) {
-    const dialog = element.closest?.("dialog[open]");
-    if (dialog) return { name: "overlay", root: dialog };
-    const player = element.closest?.("#karaokePlayer:not([hidden])");
-    if (player) return { name: "overlay", root: player };
-    if (element.closest?.("#sideNav")) return { name: "nav", root: $("#sideNav") };
-    if (element.closest?.("#queuePanel")) return { name: "queue", root: $("#queuePanel") };
-    return { name: "main", root: $(".main-column") };
-  }
-
-  function activeNavButton() {
-    return $(".nav-item.is-active")
-      || $(`.nav-item[data-view-target="${state?.activeView || "home"}"]`)
-      || $(".nav-item");
-  }
-
-  function mainEntryCandidates() {
-    const activeView = $(".view.is-active");
-    const content = activeView ? tvFocusables(activeView) : [];
-    return content.length ? content : tvFocusables($(".main-column"));
-  }
-
-  function remoteNavigationTarget(origin, direction) {
-    const region = focusRegion(origin);
-    if (region.name === "nav") {
-      const items = tvFocusables(region.root);
-      const index = items.indexOf(origin);
-      if (direction === "down") return items[index + 1] || origin;
-      if (direction === "up") return items[index - 1] || origin;
-      if (direction === "right") return nearestEntry(origin, mainEntryCandidates());
-      return origin;
-    }
-
-    let sameRegion = tvFocusables(region.root);
-    if (direction === "left" || direction === "right") {
-      // Horizontal presses should stay on the same visual row. Without this
-      // guard, WebView-like geometry can interpret a card several rows below
-      // as "left", producing a surprising diagonal jump and page scroll.
-      sameRegion = sameRegion.filter((candidate) => (
-        candidate === origin
-        || overlapsPerpendicularAxis(origin, candidate, direction)
-      ));
-    }
-    const localTarget = nearestDirectional(origin, sameRegion, direction);
-    if (localTarget) return localTarget;
-
-    if (region.name === "main" && direction === "left") {
-      return activeNavButton();
-    }
-    if (region.name === "main" && direction === "right") {
-      return nearestEntry(origin, tvFocusables($("#queuePanel")));
-    }
-    if (region.name === "queue" && direction === "left") {
-      return nearestEntry(origin, mainEntryCandidates());
-    }
-    return null;
-  }
-
-  function keepsNativeArrowBehavior(element, direction) {
-    if (!(element instanceof HTMLElement)) return false;
-    if (element instanceof HTMLTextAreaElement || element.isContentEditable) return true;
-    if (element instanceof HTMLSelectElement) return true;
-    if (!(element instanceof HTMLInputElement)) return false;
-    const type = (element.type || "text").toLowerCase();
-    if (type === "range") return direction === "left" || direction === "right";
-    return ["text", "search", "url", "email", "number", "password", "tel"]
-      .includes(type) && (direction === "left" || direction === "right");
-  }
-
-  function handleTvRemoteKey(event) {
-    if (!tvRemoteNavigationEnabled || event.ctrlKey || event.metaKey || event.altKey) return;
-    const direction = TV_DIRECTION_KEYS[event.key]
-      || TV_DIRECTION_KEY_CODES[event.keyCode];
-    if (!direction) return;
-    document.body.classList.add("is-using-remote");
-    const active = document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null;
-    if (!active || !isRenderedFocusable(active)) {
-      event.preventDefault();
-      focusWithRemote(activeNavButton());
-      return;
-    }
-    if (keepsNativeArrowBehavior(active, direction)) return;
-    const target = remoteNavigationTarget(active, direction);
-    if (!target || target === active) {
-      event.preventDefault();
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    focusWithRemote(target);
-  }
-
-  function configureTvRemoteNavigation() {
-    tvRemoteNavigationEnabled = Boolean(window.EasyKtvAndroid)
-      && window.innerWidth >= 900
-      && window.innerHeight >= 500;
-    if (!tvRemoteNavigationEnabled) return;
-    document.body.classList.add("is-tv-runtime", "is-using-remote");
-    const skipLink = $(".skip-link");
-    if (skipLink) skipLink.tabIndex = -1;
-    const brand = $(".brand");
-    if (brand) brand.tabIndex = -1;
-    document.addEventListener("keydown", handleTvRemoteKey, true);
-    document.addEventListener("focusin", (event) => {
-      if (!(event.target instanceof HTMLElement)) return;
-      $$(".is-remote-focused").forEach((item) => {
-        if (item !== event.target) item.classList.remove("is-remote-focused");
-      });
-      event.target.classList.add("is-remote-focused");
-      scrollFocusedElementIntoView(event.target);
-    });
-    window.setTimeout(() => {
-      const active = document.activeElement;
-      if (
-        !(active instanceof HTMLElement)
-        || active === document.body
-        || active.classList.contains("skip-link")
-      ) {
-        focusWithRemote(activeNavButton());
-      }
-    }, 450);
-  }
-
-  const demoSongs = [
-    {
-      id: "song-qhc",
-      title: "青花瓷",
-      artist: "周杰伦",
-      duration: "04:04",
-      durationSeconds: 244,
-      category: ["all", "mandarin", "nostalgia"],
-      tags: ["华语", "经典", "周杰伦", "国风"],
-      ready: true,
-      source: "Bilibili",
-      sourceOwner: "账号已注销",
-      bvid: "BV1RH4y1h7An",
-      coverUrl: "https://i1.hdslb.com/bfs/archive/0fcf9090aed9d6b16593c237999bdb1650019091.png",
-      quality: "1080P · 222 kbps",
-      plays: 186,
-      size: "318 MB",
-      added: "今天",
-      colors: ["#183b62", "#5579da"]
-    },
-    {
-      id: "song-hl",
-      title: "后来",
-      artist: "刘若英",
-      duration: "05:41",
-      durationSeconds: 341,
-      category: ["all", "mandarin", "nostalgia"],
-      tags: ["华语", "经典", "女声"],
-      ready: true,
-      source: "Bilibili",
-      sourceOwner: "音乐现场馆",
-      bvid: "BV1zV411x7BH",
-      coverUrl: "https://i2.hdslb.com/bfs/archive/4bd2d4cc597f5820378b757781680dc2e5496957.jpg",
-      quality: "1080P · AAC",
-      plays: 163,
-      size: "402 MB",
-      added: "昨天",
-      colors: ["#37243f", "#b96a7b"]
-    },
-    {
-      id: "song-hktk",
-      title: "海阔天空",
-      artist: "BEYOND",
-      duration: "05:24",
-      durationSeconds: 324,
-      category: ["all", "cantonese", "nostalgia"],
-      tags: ["粤语", "经典", "摇滚", "高音"],
-      ready: true,
-      source: "Bilibili",
-      sourceOwner: "经典音乐放映室",
-      bvid: "BV1Px411G7k4",
-      coverUrl: "https://i0.hdslb.com/bfs/archive/54c698749177f29792798eadea2afcbbdfb9e64f.jpg",
-      quality: "720P · AAC",
-      plays: 151,
-      size: "356 MB",
-      added: "3 天前",
-      colors: ["#203240", "#4b9caa"]
-    },
-    {
-      id: "song-xy",
-      title: "小幸运",
-      artist: "田馥甄",
-      duration: "04:36",
-      durationSeconds: 276,
-      category: ["all", "mandarin"],
-      tags: ["华语", "女声", "青春"],
-      ready: true,
-      source: "Bilibili",
-      sourceOwner: "影视音乐集",
-      bvid: "BV1QL4y1t7z4",
-      coverUrl: "https://i0.hdslb.com/bfs/archive/fee1f0abfac2ad76b39e04d5ea9f852870b0baa3.jpg",
-      quality: "1080P · AAC",
-      plays: 144,
-      size: "327 MB",
-      added: "4 天前",
-      colors: ["#32402c", "#75a96b"]
-    },
-    {
-      id: "song-r",
-      title: "如愿",
-      artist: "王菲",
-      duration: "04:25",
-      durationSeconds: 265,
-      category: ["all", "mandarin"],
-      tags: ["华语", "女声", "抒情", "高音"],
-      ready: true,
-      source: "Bilibili",
-      sourceOwner: "电影原声精选",
-      bvid: "",
-      quality: "1080P · AAC",
-      plays: 137,
-      size: "305 MB",
-      added: "5 天前",
-      colors: ["#2c2846", "#7d70c7"]
-    },
-    {
-      id: "song-gj",
-      title: "告白气球",
-      artist: "周杰伦",
-      duration: "03:35",
-      durationSeconds: 215,
-      category: ["all", "mandarin"],
-      tags: ["华语", "甜歌", "周杰伦"],
-      ready: true,
-      source: "Bilibili",
-      sourceOwner: "华语音乐馆",
-      bvid: "",
-      quality: "1080P · AAC",
-      plays: 129,
-      size: "269 MB",
-      added: "1 周前",
-      colors: ["#56322e", "#da816e"]
-    },
-    {
-      id: "song-nx",
-      title: "年少有为",
-      artist: "李荣浩",
-      duration: "04:39",
-      durationSeconds: 279,
-      category: ["all", "mandarin"],
-      tags: ["华语", "男声", "抒情"],
-      ready: false,
-      source: "Bilibili",
-      sourceOwner: "现场音乐记录",
-      bvid: "",
-      quality: "等待处理",
-      plays: 121,
-      size: "—",
-      added: "等待中",
-      colors: ["#21384a", "#6388a3"]
-    },
-    {
-      id: "song-wm",
-      title: "屋顶",
-      artist: "周杰伦 / 温岚",
-      duration: "05:17",
-      durationSeconds: 317,
-      category: ["all", "mandarin", "duet", "nostalgia"],
-      tags: ["华语", "对唱", "经典", "周杰伦"],
-      ready: true,
-      source: "Bilibili",
-      sourceOwner: "怀旧金曲社",
-      bvid: "",
-      quality: "720P · AAC",
-      plays: 118,
-      size: "344 MB",
-      added: "1 周前",
-      colors: ["#4b2e49", "#9f6e9d"]
-    },
-    {
-      id: "song-nmd",
-      title: "你最珍贵",
-      artist: "张学友 / 高慧君",
-      duration: "04:49",
-      durationSeconds: 289,
-      category: ["all", "mandarin", "duet", "nostalgia"],
-      tags: ["华语", "对唱", "经典"],
-      ready: true,
-      source: "Bilibili",
-      sourceOwner: "经典对唱频道",
-      bvid: "",
-      quality: "1080P · AAC",
-      plays: 112,
-      size: "333 MB",
-      added: "2 周前",
-      colors: ["#3c3223", "#a98b52"]
-    },
-    {
-      id: "song-hry",
-      title: "红日",
-      artist: "李克勤",
-      duration: "04:51",
-      durationSeconds: 291,
-      category: ["all", "cantonese", "nostalgia"],
-      tags: ["粤语", "经典", "励志"],
-      ready: true,
-      source: "Bilibili",
-      sourceOwner: "粤语金曲馆",
-      bvid: "",
-      quality: "720P · AAC",
-      plays: 106,
-      size: "297 MB",
-      added: "2 周前",
-      colors: ["#552d26", "#d2644d"]
-    },
-    {
-      id: "song-gyg",
-      title: "光阴的故事",
-      artist: "罗大佑",
-      duration: "03:55",
-      durationSeconds: 235,
-      category: ["all", "mandarin", "nostalgia"],
-      tags: ["华语", "经典", "民谣"],
-      ready: false,
-      source: "Bilibili",
-      sourceOwner: "岁月留声机",
-      bvid: "",
-      quality: "分离中 · 68%",
-      plays: 98,
-      size: "临时 241 MB",
-      added: "处理中",
-      colors: ["#3d392b", "#938554"]
-    },
-    {
-      id: "song-xdh",
-      title: "相爱很难",
-      artist: "张学友 / 梅艳芳",
-      duration: "03:44",
-      durationSeconds: 224,
-      category: ["all", "cantonese", "duet", "nostalgia"],
-      tags: ["粤语", "对唱", "经典"],
-      ready: true,
-      source: "Bilibili",
-      sourceOwner: "港乐现场",
-      bvid: "",
-      quality: "1080P · AAC",
-      plays: 92,
-      size: "289 MB",
-      added: "3 周前",
-      colors: ["#302744", "#7c6898"]
-    }
-  ];
-
-  const demoQueue = [];
-
-  const demoTasks = [];
-
-  const artists = [
-    { name: "周杰伦", initial: "Z", songs: 42, colors: ["#23436b", "#6d8fcb"], glow: "rgba(83, 134, 224, .23)", portraitUrl: "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9b/%E5%91%A8%E6%9D%B0%E5%80%AB_Jay_Chou_in_2026.jpg/500px-%E5%91%A8%E6%9D%B0%E5%80%AB_Jay_Chou_in_2026.jpg" },
-    { name: "刘若英", initial: "L", songs: 18, colors: ["#513446", "#bd718d"], glow: "rgba(216, 104, 144, .18)", portraitUrl: "https://upload.wikimedia.org/wikipedia/commons/7/7f/%E5%8A%89%E8%8B%A5%E8%8B%B1%E7%8D%B2%E5%BE%97%E7%AC%AC35%E5%B1%86%E9%87%91%E9%A6%AC%E7%8D%8E%E8%A9%95%E5%AF%A9%E5%9C%98%E7%89%B9%E5%88%A5%E7%8D%8E.jpg" },
-    { name: "王菲", initial: "W", songs: 27, colors: ["#302d59", "#8d7bd4"], glow: "rgba(139, 117, 225, .2)", portraitUrl: "https://upload.wikimedia.org/wikipedia/commons/thumb/f/fe/Faye_Wong_%28cropped%29.jpg/500px-Faye_Wong_%28cropped%29.jpg" },
-    { name: "陈奕迅", initial: "C", songs: 36, colors: ["#334237", "#719679"], glow: "rgba(111, 176, 134, .18)", portraitUrl: "https://upload.wikimedia.org/wikipedia/commons/thumb/3/3e/%E4%B8%8A%E6%B5%B7_%E5%92%AA%E5%92%95%E9%A2%81%E5%A5%96%E7%A4%BC%E7%BA%A2%E6%AF%AF_%281%29.jpg/500px-%E4%B8%8A%E6%B5%B7_%E5%92%AA%E5%92%95%E9%A2%81%E5%A5%96%E7%A4%BC%E7%BA%A2%E6%AF%AF_%281%29.jpg" },
-    { name: "BEYOND", initial: "B", songs: 31, colors: ["#1f3d48", "#4c9db1"], glow: "rgba(66, 170, 195, .18)", portraitUrl: "https://upload.wikimedia.org/wikipedia/commons/thumb/e/e7/Paul_Wong.JPG/500px-Paul_Wong.JPG" },
-    { name: "张学友", initial: "Z", songs: 39, colors: ["#4c3d2a", "#ac8852"], glow: "rgba(218, 169, 93, .17)", portraitUrl: "https://upload.wikimedia.org/wikipedia/commons/thumb/0/0e/%E5%BC%B5%E5%AD%B8%E5%8F%8B_Jacky_Cheung_2024.jpg/500px-%E5%BC%B5%E5%AD%B8%E5%8F%8B_Jacky_Cheung_2024.jpg" },
-    { name: "田馥甄", initial: "T", songs: 16, colors: ["#354436", "#7ba47c"], glow: "rgba(109, 190, 128, .16)", portraitUrl: "https://upload.wikimedia.org/wikipedia/commons/thumb/f/f1/Hebe_hsinchu_20151017.jpg/500px-Hebe_hsinchu_20151017.jpg" },
-    { name: "李荣浩", initial: "L", songs: 21, colors: ["#27384a", "#667f9e"], glow: "rgba(96, 132, 184, .2)", portraitUrl: "https://upload.wikimedia.org/wikipedia/commons/thumb/b/b6/%E5%85%88%E7%94%9F%E5%8A%9B%E9%87%8F%E6%BC%94%E5%94%B1%E4%BC%9A%E2%80%94%E6%9D%8E%E8%8D%A3%E6%B5%A9_%283%29.jpg/500px-%E5%85%88%E7%94%9F%E5%8A%9B%E9%87%8F%E6%BC%94%E5%94%B1%E4%BC%9A%E2%80%94%E6%9D%8E%E8%8D%A3%E6%B5%A9_%283%29.jpg" }
-  ];
-
   const LYRIC_OFFSET_STORAGE_KEY = "shengyu-ktv-lyric-offsets-v1";
   const VIDEO_HEIGHT_STORAGE_KEY = "shengyu-ktv-video-height-v1";
   const LYRIC_OFFSET_STEP_SECONDS = 0.2;
   const LYRIC_OFFSET_LIMIT_SECONDS = 6;
-  const PLAYER_CONTROLS_IDLE_MS = 2_000;
+  const PLAYER_CONTROLS_IDLE_MS = 6_000;
   const BILIBILI_LOGIN_POLL_MS = 1_700;
   const DEFAULT_ROOM_ID = "03";
 
@@ -579,61 +41,58 @@
   }
 
   const state = {
-    songs: demoSongs,
+    songs: [],
+    history: [], ranking: [],
     remoteSongs: [],
-    remoteTotal: 0,
     searchLoading: false,
     searchError: "",
     searchRequestToken: 0,
-    queue: demoQueue,
+    queue: [],
     roomId: roomIdFromLocation(),
     roomRevision: 0,
     roomEventId: 0,
-    sessionRole: "",
-    sessionExpiresAt: 0,
     joinUrl: "",
-    bilibiliAuth: { checked: false, logged_in: false, error: "" },
-    bilibiliLoginPending: false,
+    bilibiliAuth: { logged_in: false, error: "" },
     maxVideoHeight: readMaxVideoHeight(),
-    tasks: demoTasks,
+    tasks: [],
     storage: null,
     storageVolumes: null,
     storageBusy: false,
     activeView: "home",
     viewHistory: [],
-    activeCategory: "all",
-    activeArtistInitial: "all",
-    readyFilter: "all",
     librarySort: "recent",
-    libraryPage: 1,
     libraryPageSize: 12,
     selectedSong: null,
-    currentSongId: "song-qhc",
+    currentSongId: "",
     currentQueueItemId: "",
     currentSinger: "本桌",
     importResource: null,
-    importSong: null,
     lyricSong: null,
     lyricCandidates: [],
     lyricSearchToken: 0,
     lyrics: null,
     lyricsSongId: "",
     lyricsVisible: false,
-    lyricLineIndex: -1,
+    playerOpen: false,
+    pitch: 0,
+    tempo: 1,
+    volume: 0.82,
     lyricOffsets: readLyricOffsets(),
     lyricOffsetSeconds: 0,
     loadedMediaSignature: "",
     playing: false,
     originalMode: false,
-    elapsed: 78,
-    duration: 244,
+    elapsed: 0,
+    duration: 0,
     apiAvailable: false
   };
 
   let playerControlsHideTimer = null;
-  let lastHandledMediaEndSongId = "";
-  let playerControlRequestId = 0;
-  let lastAppliedPlayerControl = 0;
+  let engine;
+  let lyricView;
+  let lyricRequest = null;
+  let playerReturnFocus;
+  let roomSeek = false;
   let roomSocket = null;
   let roomSocketReconnectTimer = null;
   let roomSnapshotRefreshTimer = null;
@@ -657,53 +116,77 @@
     };
   }
 
+  function queryParams(fields) {
+    const params = new URLSearchParams();
+    Object.entries(fields).forEach(([key, value]) => params.append(key, value));
+    return params;
+  }
+
   function roomCommandQuery() {
-    return new URLSearchParams(roomCommandFields()).toString();
+    return queryParams(roomCommandFields()).toString();
   }
 
+  const encode = (value) => String(value ?? "")
+    // Android 10's stock WebView 83 predates String.prototype.replaceAll.
+    // Global regular expressions keep the same escaping behavior on old TVs.
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+
+  const root = document.documentElement;
+  const isGuestRoom = () => root.classList.contains("guest");
+  const byId = new Map();
+  const getSong = id => byId.get(id);
+  const currentSong = () => getSong(state.currentSongId);
+  const songHasPlayableMedia = song => Boolean((song?.ready || song?.status === "downloaded") && (song.media?.original || song.media?.accompaniment));
+  const artist = song => song.artist || song.sourceOwner || "未知歌手";
+  const duration = song => song.duration || formatTime(song.durationSeconds || 0);
+  const wide = matchMedia("(min-width:1280px)");
+  const phone = matchMedia("(max-width:700px)");
+  const paths = {
+    wave: "M2 10v4m5-9v14m5-17v20m5-16v12m5-8v4",
+    mic: "M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0z M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-4 0h8",
+    artist: "M7 7a5 5 0 1 1 10 0 5 5 0 1 1-10 0 M3 22a9 8 0 0 1 18 0",
+    chart: "M3 21V11h5v10zm6.5 0V3h5v18zm6.5 0V8h5v13z",
+    disc: "M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0M9 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0 M6 12a6 6 0 0 1 6-6",
+    queue: "M3 5h18M3 11h12M3 17h7m5-1 2 2 5-6",
+    settings: "M3 6h5m4 0h9M3 17h9m4 0h5M8 3h4v6H8zm4 11h4v6h-4z",
+    screen: "M2 4h20v14H2z M8 22h8m-4-4v4M10 8l5 3-5 3z",
+    search: "M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0m12 5 6 6",
+    phone: "M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2M10 18h4",
+    plus: "M12 4v16M4 12h16",
+    sort: "M4 5h10M4 11h7M4 17h4M18 4v16l-4-4m4 4 4-4",
+    play: "M6 3l14 9-14 9z",
+    pause: "M6 4h4v16H6zm8 0h4v16h-4z",
+    repeat: "M5 8a9 9 0 1 1-1 7M5 3v6h6",
+    next: "M4 4l12 8-12 8zM20 4v16",
+    pitch: "M9 17V6l11-3v11M3 18a3 3 0 1 0 6 0 3 3 0 1 0-6 0m11-3a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
+    speed: "M4 19a10 10 0 1 1 16 0H4zm8-5 5-6",
+    volume: "M3 9h4l5-5v16l-5-5H3zM16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14",
+    lyrics: "M3 4h18v16H3zm4 5h10M7 14h7",
+    recent: "M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0m10-6v6l4 2"
+  };
+  const icon = name => `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`;
+  function label(id, text, name) {
+    const button = document.getElementById(id);
+    if (button.textContent === text && (!name || button.dataset.icon === name)) return;
+    if (name) button.dataset.icon = name;
+    button.innerHTML = icon(button.dataset.icon) + encode(text);
+  }
+  function setText(selector, value) {
+    const node = $(selector);
+    if (node.textContent !== value) node.textContent = value;
+  }
   function normalizeSong(song) {
-    const normalized = {
-      category: ["all"],
-      tags: ["Bilibili"],
-      colors: ["#253c57", "#6987bd"],
-      artist: "",
-      sourceOwner: "",
-      duration: "00:00",
-      durationSeconds: 0,
-      coverUrl: "",
-      quality: "",
-      ready: false,
-      remote: false,
-      media: {},
-      hasEmbeddedLyrics: false,
-      ...song
-    };
-    if (normalized.remote && normalized.cleanTitle) {
-      normalized.originalTitle = normalized.title;
-      normalized.title = normalized.cleanTitle;
-    }
-    if (
-      String(normalized.id).startsWith("song-")
-      && !normalized.media?.original
-      && !normalized.media?.accompaniment
-    ) {
-      normalized.ready = false;
-      normalized.demo = true;
-      normalized.status = "catalog";
-    }
-    return normalized;
+    return { ...song, title: (song.remote && song.cleanTitle) || song.title || song.bvid || "未命名歌曲" };
   }
-
-  const getSong = (id) => state.songs.find((song) => song.id === id);
-  const isGuestRoom = () => document.body.classList.contains("is-room-guest");
-  const getRemoteSong = (bvid) => state.remoteSongs.find(
-    (song) => song.bvid === bvid
-  );
-  const currentSong = () => getSong(state.currentSongId) || state.songs[0];
-  const songHasPlayableMedia = (song) => Boolean(
-    song?.media?.original || song?.media?.accompaniment
-  );
-
+  function indexSongs(songs) {
+    byId.clear();
+    state.songs = songs.map(normalizeSong);
+    state.songs.forEach(song => byId.set(song.id, song));
+  }
   function lyricOffsetForSong(songId) {
     const offset = Number(state.lyricOffsets[songId]);
     return Number.isFinite(offset)
@@ -757,352 +240,847 @@
     });
   }
 
+  // A second Next press can arrive before SQLite acknowledges the first.
+  // Exclude all claimed entries until their individual commands settle.
+  const startingEntries = new Set();
   function pendingQueueItems() {
     const currentQueueItemId = String(state.currentQueueItemId || "");
     return state.queue.filter(
-      (item) => String(item?.id || "") !== currentQueueItemId
+      item => item.id !== currentQueueItemId && !startingEntries.has(item.id)
     );
-  }
-
-  function queueEntryForSong(songId) {
-    return pendingQueueItems().find((item) => item.songId === songId) || null;
-  }
-
-  function consumeQueueItemLocally(queueItemId) {
-    const index = state.queue.findIndex((item) => item.id === queueItemId);
-    if (index < 0) return null;
-    return state.queue.splice(index, 1)[0];
   }
 
   function nextPlayableQueueEntry() {
     for (const item of pendingQueueItems()) {
       const song = getSong(item.songId);
-      if (song?.ready && songHasPlayableMedia(song)) return { item, song };
+      if (songHasPlayableMedia(song)) return { item, song };
     }
     return null;
   }
 
-  function setPlayerControlsHidden(hidden) {
-    const player = $("#karaokePlayer");
-    if (!player) return;
-    player.classList.toggle("is-controls-hidden", hidden);
-    [$(".karaoke-topbar", player), $(".karaoke-controls", player)].forEach((element) => {
-      if (!element) return;
-      element.toggleAttribute("inert", hidden);
-      element.setAttribute("aria-hidden", String(hidden));
+  // Keep the action and record identity, as well as the old position for a deleted row.
+  const controls = "button,input,textarea";
+  const regionSelector = "[data-region],dialog,#karaokePlayer";
+  const dialogStack = [];
+  const activeDialog = () => dialogStack[dialogStack.length - 1]?.dialog;
+  const region = element => element?.closest(regionSelector);
+  const scope = () => activeDialog() || (state.playerOpen ? $("#karaokePlayer") : $("#appShell"));
+  const visible = element => Boolean(element?.isConnected && !element.disabled &&
+    !element.closest("[hidden],[inert]") && element.getClientRects().length &&
+    getComputedStyle(element).visibility !== "hidden");
+  const focusables = parent => $$(controls, parent).filter(visible);
+  function remember(element = document.activeElement) {
+    const area = region(element);
+    if (!area) return null;
+    return { element, area, key: element.dataset.key, index: focusables(area).indexOf(element) };
+  }
+  function resolve(saved) {
+    if (!saved) return null;
+    if (visible(saved.element)) return saved.element;
+    const items = focusables(saved.area);
+    return (saved.key && items.find(el => el.dataset.key === saved.key)) ||
+      items[Math.min(saved.index, items.length - 1)];
+  }
+  function place(element) {
+    if (!visible(element) || !scope().contains(element)) return false;
+    element.focus({ preventScroll:true });
+    const area = region(element);
+    if (area && area.scrollHeight > area.clientHeight) {
+      const outer = area.getBoundingClientRect(), inner = element.getBoundingClientRect();
+      const top = inner.top - outer.top - 7, bottom = inner.bottom - outer.bottom + 7;
+      if (top < 0 || bottom > 0) area.scrollTop += top < 0 ? top : bottom;
+    }
+    return true;
+  }
+  function restore(saved) {
+    if (place(resolve(saved))) return;
+    if (state.playerOpen && !activeDialog()) {
+      if (controlsHidden()) $("#karaokePlayer").focus();
+      else place($("#playerPlayButton"));
+      return;
+    }
+    if (activeDialog()) place(focusables(activeDialog())[0]);
+    else place($(".nav-list [aria-current]")) || place($("#pageSearchInput"));
+  }
+  const markup = new WeakMap();
+  function paint(selector, html) {
+    const target = $(selector);
+    if (markup.get(target) === html) return;
+    const focus = target.contains(document.activeElement) && remember();
+    target.innerHTML = html;
+    markup.set(target, html);
+    if (focus) restore(focus);
+  }
+  const viewMemory = new Map();
+  let queueReturnFocus;
+  function displayView() {
+    const name = state.activeView;
+    const queue = $("#queuePanel");
+    (wide.matches ? $("#appShell") : $(".workspace")).appendChild(queue);
+    queue.classList.toggle("is-active", name === "queue");
+    $("#main-content").hidden = name === "queue" && !wide.matches;
+    $$("[data-view]").forEach(el => el.classList.toggle("is-active", el.dataset.view === name));
+    const active = name === "search" || (phone.matches && ["charts","artists"].includes(name)) ? "home" : name;
+    $$(".nav-list [data-view-target]").forEach(el => {
+      if (el.dataset.viewTarget === active) el.setAttribute("aria-current", "page");
+      else el.removeAttribute("aria-current");
     });
   }
-
-  function clearPlayerControlsAutoHide() {
-    if (!playerControlsHideTimer) return;
-    window.clearTimeout(playerControlsHideTimer);
-    playerControlsHideTimer = null;
+  function navigate(name, { back = false, search = false, saved = null } = {}) {
+    if (name === "queue" && wide.matches) {
+      queueReturnFocus = remember();
+      place(focusables($("#queuePanel"))[0]);
+      return;
+    }
+    $("#toastRegion").hidden = true;
+    const main = $("#main-content");
+    const previous = state.activeView;
+    if (previous !== name) {
+      if (!back) {
+        const focus = region(document.activeElement) === $("#sideNav") ? viewMemory.get(previous) || remember() : remember();
+        state.viewHistory.push({ name:previous, focus, scroll:main.scrollTop, query:$("#pageSearchInput").value });
+        if (state.viewHistory.length > 32) state.viewHistory.shift();
+      }
+      state.activeView = name;
+      displayView();
+      renderView();
+      main.scrollTop = saved?.scroll || 0;
+      if (name === "settings" && !isGuestRoom() && state.apiAvailable) loadStorageVolumes({ quiet:true });
+    }
+    if (search) place($("#pageSearchInput"));
+    else if (saved) restore(saved.focus);
+    else {
+      const pane = name === "queue" ? $("#queuePanel") : main;
+      if (name === "home" && !viewMemory.has(name)) place($("#pageSearchInput"));
+      else place(resolve(viewMemory.get(name))) || place(focusables(pane)[0]) || restore();
+    }
   }
-
-  function revealPlayerControls() {
-    const player = $("#karaokePlayer");
-    if (player?.hidden || !player?.classList.contains("is-visible")) return;
+  function openDialog(dialog) {
+    if (dialog.hasAttribute("open")) return;
     clearPlayerControlsAutoHide();
-    setPlayerControlsHidden(false);
-    playerControlsHideTimer = window.setTimeout(() => {
-      playerControlsHideTimer = null;
-      if (!player.hidden && player.classList.contains("is-visible")) {
-        setPlayerControlsHidden(true);
-      }
-    }, PLAYER_CONTROLS_IDLE_MS);
+    dialogStack.push({ dialog, saved:remember() });
+    dialog.showModal();
+    dialog.scrollTop = 0;
+    place($("[autofocus]", dialog) || focusables(dialog)[0]);
   }
-  const encode = (value) => String(value ?? "")
-    // Android 10's stock WebView 83 predates String.prototype.replaceAll.
-    // Global regular expressions keep the same escaping behavior on old TVs.
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
-
-  function colorStyle(song) {
-    return `--cover-a:${song.colors?.[0] || "#233b58"};--cover-b:${song.colors?.[1] || "#647bd0"}`;
+  function onDialogClosed(dialog) {
+    if (activeDialog() !== dialog || dialog.hasAttribute("open")) return;
+    const previous = dialogStack.pop();
+    if (dialog.id === "bilibiliLoginDialog") stopBilibiliLoginPolling({ cancel:true });
+    if (dialog.id === "lyricsDialog") {
+      state.lyricSearchToken++;
+      $("#lyricsSearchButton").removeAttribute("aria-busy");
+    }
+    if (dialog.id === "confirmDialog") previous.confirm(false);
+    if (dialog.contains($("#toastRegion"))) {
+      $("#toastRegion").hidden = true;
+      document.body.appendChild($("#toastRegion"));
+    }
+    if (state.playerOpen && !activeDialog()) revealPlayerControls();
+    restore(previous.saved);
   }
-
-  function coverImage(song) {
-    if (!song.coverUrl) return "";
-    return `
-      <img class="song-cover-image" src="${encode(song.coverUrl)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">
-      <span class="song-cover-overlay" aria-hidden="true"></span>`;
+  function closeDialog(dialog) {
+    if (dialog !== activeDialog()) return;
+    dialog.close();
+    onDialogClosed(dialog);
   }
-
-  function renderSongCard(song) {
-    const statusClass = song.ready ? "ready" : "processing";
-    const status = song.ready ? "伴奏就绪" : song.demo ? "需导入" : "需预处理";
-    return `
-      <article class="song-card" data-song-card="${encode(song.id)}" tabindex="0" aria-label="${encode(song.title)}，${encode(song.artist)}">
-        <div class="song-cover ${song.coverUrl ? "has-image" : ""}" style="${colorStyle(song)}">
-          ${coverImage(song)}
-          <span class="cover-source">B站片源</span>
-          <span class="song-status ${statusClass}">${status}</span>
-          <span class="cover-initial">${encode(song.title.slice(0, 2))}</span>
-        </div>
-        <div class="song-card-body">
-          <div class="song-card-copy">
-            <strong>${encode(song.title)}</strong>
-            <span>${encode(song.artist)} · ${encode(song.duration)}</span>
-          </div>
-          <button class="add-song-button" type="button" data-add-song="${encode(song.id)}" aria-label="点唱 ${encode(song.title)}">＋</button>
-        </div>
-      </article>`;
-  }
-
-  function renderRecommended(category = state.activeCategory) {
-    const grid = $("#recommendedGrid");
-    if (!grid) return;
-    const filtered = state.songs
-      .filter((song) => category === "all" ? true : song.category.includes(category))
-      .slice(0, 4);
-    grid.innerHTML = filtered.map(renderSongCard).join("");
-  }
-
-  function normalizedSearchText(song) {
-    return [song.title, song.artist, song.bvid, ...(song.tags || [])].join(" ").toLowerCase();
-  }
-
-  function filteredLocalSongs() {
-    const query = ($("#pageSearchInput")?.value || "").trim().toLowerCase();
-    return state.songs.filter((song) => {
-      const matchesQuery = !query || normalizedSearchText(song).includes(query);
-      const matchesReady = state.readyFilter === "all"
-        || (state.readyFilter === "ready" && song.ready)
-        || (state.readyFilter === "remote" && !song.ready);
-      return matchesQuery && matchesReady;
+  function confirmAction(message) {
+    const dialog = $("#confirmDialog");
+    $("p", dialog).textContent = message;
+    return new Promise(resolve => {
+      openDialog(dialog);
+      dialogStack[dialogStack.length - 1].confirm = resolve;
     });
   }
-
-  function filteredRemoteSongs() {
-    if (state.readyFilter === "ready") return [];
-    const localBvids = new Set(
-      state.songs.map((song) => song.bvid).filter(Boolean)
-    );
-    return state.remoteSongs.filter((song) => !localBvids.has(song.bvid));
+  function handleAndroidBack() {
+    if (activeDialog()) closeDialog(activeDialog());
+    else if (state.playerOpen) {
+      if (controlsHidden()) closePlayer();
+      else hidePlayerControls();
+    } else if (wide.matches && region(document.activeElement) === $("#queuePanel")) {
+      restore(queueReturnFocus || viewMemory.get(state.activeView));
+    } else if (state.viewHistory.length) {
+      const saved = state.viewHistory.pop();
+      if (saved.name === "search" && $("#pageSearchInput").value !== saved.query) {
+        search(saved.query, true, saved);
+      } else navigate(saved.name, { back:true, saved });
+    } else if (state.activeView !== "home") navigate("home", { back:true });
+    else return false;
+    return true;
   }
+  window.EasyKtvAndroidBack = Object.freeze({ handle:handleAndroidBack });
 
-  function setSearchConnection(mode, message) {
-    const element = $("#searchConnection");
-    if (!element) return;
-    element.classList.remove("is-live", "is-loading", "is-error");
-    if (mode) element.classList.add(`is-${mode}`);
-    element.innerHTML = `<i></i>${encode(message)}`;
+  // Move within actual visual rows, including wrapped actions and rows outside
+  // the viewport. Crossing a pane boundary is explicit so fixed bars can't
+  // intercept Down while scrolling through songs.
+  function rowsIn(area) {
+    const rows = [];
+    const boxes = focusables(area).map(el => {
+      const rect = el.getBoundingClientRect();
+      return { el, x:rect.left + rect.width / 2, y:rect.top + rect.height / 2 };
+    }).sort((a,b) => a.y - b.y);
+    for (const box of boxes) {
+      let row = rows[rows.length - 1];
+      if (!row || box.y - row[0].y > 21) { row = []; rows.push(row); }
+      row.push(box);
+    }
+    return rows.map(row => row.sort((a,b) => a.x - b.x));
   }
-
-  function renderSearchRow(song) {
-    const remote = song.remote === true;
-    const guest = isGuestRoom();
-    const tags = Array.isArray(song.tags) ? song.tags : [];
-    const detail = song.artist || tags.slice(0, 2).join(" / ") || "B站视频";
-    const status = remote
-      ? "导入并生成伴奏"
-      : song.demo
-        ? "推荐样例，需从 B站导入"
-      : song.ready
-        ? "可立即演唱"
-        : song.status === "failed"
-          ? "处理失败，可重试"
-          : "后台处理中";
-    const action = remote
-      ? guest
-        ? `<button class="result-add" type="button" data-add-remote="${encode(song.bvid)}" aria-label="点唱 ${encode(song.title)}">＋</button>`
-        : `<button class="result-add is-import" type="button" data-import-source="${encode(song.bvid)}" aria-label="导入 ${encode(song.title)}">↓</button>`
-      : `<button class="result-add" type="button" data-add-song="${encode(song.id)}" aria-label="点唱 ${encode(song.title)}">＋</button>`;
-    return `
-      <article class="search-result ${remote ? "is-remote" : ""}"${remote ? ` data-remote-song="${encode(song.bvid)}"` : ""}>
-        <div class="result-cover ${song.coverUrl ? "has-image" : ""}" style="${colorStyle(song)}">${coverImage(song)}</div>
-        <div class="result-main">
-          <strong>${encode(song.title)}</strong>
-          <span>${encode(detail)}</span>
-        </div>
-        <div class="result-source">
-          <strong>${encode(song.sourceOwner ? `UP · ${song.sourceOwner}` : "本地曲库")}</strong>
-          <span>${encode(song.bvid || "本地媒体")}</span>
-        </div>
-        <span class="result-duration">${encode(song.duration)}</span>
-        <span class="ready-state ${remote || !song.ready ? "remote" : ""}">${encode(status)}</span>
-        ${action}
-      </article>`;
-  }
-
-  function renderSearchResults() {
-    const results = $("#searchResults");
-    if (!results) return;
-    const localSongs = filteredLocalSongs();
-    const remoteSongs = filteredRemoteSongs();
-    const songs = [...localSongs, ...remoteSongs];
-    const readyCount = localSongs.filter((song) => song.ready).length;
-    $("#resultCount").textContent = state.remoteSongs.length
-      ? `本地 ${localSongs.length} 首 · B站 ${remoteSongs.length} 条 · ${readyCount} 首可立即演唱`
-      : `本地 ${localSongs.length} 首 · ${readyCount} 首可立即演唱`;
-    if (state.searchLoading && !songs.length) {
-      results.innerHTML = `
-        <div class="search-loading">
-          <div><span></span><strong>正在搜索 B站全站片源…</strong></div>
-        </div>`;
+  function moveFocus(key) {
+    const origin = document.activeElement, area = region(origin);
+    if (!area || !scope().contains(origin)) return restore();
+    const rows = rowsIn(area);
+    const y = rows.findIndex(row => row.some(box => box.el === origin));
+    if (y < 0) return restore();
+    const row = rows[y], x = row.findIndex(box => box.el === origin);
+    const vertical = key === "ArrowUp" || key === "ArrowDown";
+    const step = key === "ArrowLeft" || key === "ArrowUp" ? -1 : 1;
+    // Up and Down must never land on a delete button by accident.
+    const deletes = el => el.matches("[data-delete-song],[data-remove]");
+    const landing = items => {
+      const safe = deletes(origin) ? [] : items?.filter(item => !deletes(item.el));
+      return safe?.length ? safe : items;
+    };
+    const closest = (items, axis) => landing(items)?.reduce((best, item) =>
+      Math.abs(item[axis] - row[x][axis]) < Math.abs(best[axis] - row[x][axis]) ? item : best)?.el;
+    const target = vertical ? closest(rows[y + step], "x") : row[x + step]?.el;
+    if (target) return place(target);
+    if (activeDialog() || state.playerOpen) return;
+    const nav = $("#sideNav"), bar = $("#playBar"), search = $("#searchForm");
+    const queue = $("#queuePanel"), main = $("#main-content"), status = $("#connection");
+    const pane = main.hidden ? queue : main;
+    if (!vertical) {
+      if (area === nav && !phone.matches && step < 0) {
+        place(focusables(bar)[0] || $("#pageSearchInput"));
+      } else if (area === nav && !phone.matches && step > 0) {
+        place(resolve(viewMemory.get(state.activeView))) || place($("#pageSearchInput"));
+      } else if (step < 0 && area === queue && wide.matches) {
+        place(resolve(viewMemory.get(state.activeView))) || place($("#pageSearchInput"));
+      } else if (step < 0 && !phone.matches) {
+        place($(".nav-list [aria-current]"));
+      } else if (step > 0 && wide.matches && (area === main || area === search)) {
+        queueReturnFocus = remember();
+        place(focusables(queue)[0]);
+      }
       return;
     }
-    if (!songs.length) {
-      results.innerHTML = `
-        <div class="result-empty">
-          <span>⌕</span>
-          <strong>${state.searchError ? "B站搜索暂时不可用" : "没有找到匹配片源"}</strong>
-          <small>${encode(state.searchError || "可以换一个关键词，或直接粘贴 BV 号读取片源。")}</small>
-        </div>`;
+    const order = [status, search, pane, bar];
+    if (phone.matches) order.push(nav);
+    if (area === nav && !phone.matches) {
+      place(step > 0 ? focusables(bar)[0] || $("#pageSearchInput") : $("#pageSearchInput"));
       return;
     }
-    const loadingRow = state.searchLoading
-      ? `<div class="search-loading"><div><span></span><strong>仍在获取更多 B站结果…</strong></div></div>`
-      : "";
-    results.innerHTML = songs.map(renderSearchRow).join("") + loadingRow;
-  }
-
-  let remoteSearchTimer;
-
-  async function searchBilibiliNow() {
-    const query = ($("#pageSearchInput")?.value || "").trim();
-    if (query.length < 2 && !/BV[0-9A-Za-z]{10}/i.test(query)) {
-      state.remoteSongs = [];
-      state.remoteTotal = 0;
-      state.searchLoading = false;
-      state.searchError = "";
-      setSearchConnection("", "输入至少 2 个字，开始搜索 B站");
-      renderSearchResults();
+    if (area === queue && wide.matches) {
+      place(step > 0 ? focusables(bar).slice(-1)[0] || $("#pageSearchInput") : $("#pageSearchInput"));
       return;
     }
-    const token = ++state.searchRequestToken;
-    state.searchLoading = true;
-    state.searchError = "";
-    setSearchConnection("loading", "正在连接 B站实时搜索");
-    renderSearchResults();
-    try {
-      const params = new URLSearchParams({
-        q: query,
-        page: "1",
-        page_size: "24"
-      });
-      const payload = await requestApi(`/api/bilibili/search?${params}`);
-      if (token !== state.searchRequestToken) return;
-      state.remoteSongs = (payload.results || []).map(normalizeSong);
-      state.remoteTotal = Number(payload.total || state.remoteSongs.length);
-      setSearchConnection(
-        "live",
-        `B站已连接 · 返回 ${state.remoteSongs.length} / ${state.remoteTotal} 条`
-      );
-    } catch (error) {
-      if (token !== state.searchRequestToken) return;
-      state.remoteSongs = [];
-      state.remoteTotal = 0;
-      state.searchError = error.message;
-      setSearchConnection("error", "B站连接失败，可粘贴 BV 号重试");
-    } finally {
-      if (token === state.searchRequestToken) {
-        state.searchLoading = false;
-        renderSearchResults();
+    let i = order.indexOf(area);
+    for (let n = 1; n < order.length; n++) {
+      i = (i + step + order.length) % order.length;
+      const next = rowsIn(order[i]);
+      if (next.length) {
+        place(closest(next[step > 0 ? 0 : next.length - 1], "x"));
+        return;
       }
     }
   }
-
-  function scheduleBilibiliSearch({ immediate = false } = {}) {
-    clearTimeout(remoteSearchTimer);
-    remoteSearchTimer = window.setTimeout(
-      searchBilibiliNow,
-      immediate ? 0 : 420
-    );
+  function handleKey(event) {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    const code = event.keyCode;
+    const key = event.key && event.key !== "Unidentified" ? event.key :
+      ({ 4:"Back", 13:"Enter", 37:"ArrowLeft", 38:"ArrowUp", 39:"ArrowRight", 40:"ArrowDown", 19:"ArrowUp", 20:"ArrowDown", 21:"ArrowLeft", 22:"ArrowRight", 23:"Enter",
+        66:"Enter", 85:"MediaPlayPause", 86:"MediaStop", 87:"MediaTrackNext",
+        126:"MediaPlay", 127:"MediaPause" })[code];
+    const el = document.activeElement;
+    const editing = el.matches("input:not([type=range]):not([type=checkbox]),textarea");
+    const arrow = /^Arrow(Left|Right|Up|Down)$/.test(key);
+    const ok = ["Enter","OK","Select","Accept"].includes(key);
+    const media = {
+      MediaPlayPause:togglePlayback, MediaPlay:() => { if (!state.playing) togglePlayback(); },
+      MediaPause:() => { if (state.playing) togglePlayback(); },
+      MediaTrackNext:() => playNextSong(), MediaStop:stopPlayback
+    };
+    if (Object.prototype.hasOwnProperty.call(media, key) && !isGuestRoom()) {
+      event.preventDefault();
+      if (!event.repeat) media[key]();
+      return;
+    }
+    if (["Back","Escape","BrowserBack","GoBack"].includes(key) || (key === "Backspace" && !editing)) {
+      if (event.repeat || handleAndroidBack()) event.preventDefault();
+      return;
+    }
+    if (arrow || ok || key === "Tab") root.classList.add("remote");
+    if (ok && editing && key !== "Enter") {
+      event.preventDefault();
+      if (el.id === "pageSearchInput") search(el.value, true);
+      else if (el.id === "lyricsSearchInput") searchLyricsForSong();
+      else if (el.id === "bvidInput") inspectBvid();
+      else el.click();
+      return;
+    }
+    if (state.playerOpen && !activeDialog()) {
+      if (controlsHidden()) {
+        event.preventDefault();
+        if (key === "ArrowLeft" || key === "ArrowRight") seekBy(key === "ArrowLeft" ? -5 : 5);
+        else revealPlayerControls(true);
+        return;
+      }
+      revealPlayerControls();
+      if (key === " ") { event.preventDefault(); togglePlayback(); return; }
+    }
+    if (arrow) {
+      if (el.type === "range" && ["ArrowLeft","ArrowRight"].includes(key)) return;
+      if (editing && !root.classList.contains("tv") && el.value &&
+        ((key === "ArrowLeft" && el.selectionStart > 0) ||
+         (key === "ArrowRight" && el.selectionEnd < el.value.length))) return;
+      event.preventDefault();
+      moveFocus(key);
+    } else if (ok && !editing) {
+      event.preventDefault();
+      if (!event.repeat && el.matches(controls)) el.click();
+    }
   }
 
-  function resetGuestSearchAfterQueue() {
-    if (!isGuestRoom()) return;
+  const suggestions = ["周杰伦","孙燕姿","陈奕迅","王菲","五月天","邓紫棋"];
+  const empty = (text, action = "去搜歌") =>
+    `<div class="empty">${encode(text)}${action ? `<button data-search="">${action}</button>` : ""}</div>`;
+  const tiles = names => `<div class="tiles">${names.map(name =>
+    `<button data-search="${encode(name)}" data-key="search-${encode(name)}">${icon("search")}<span>${encode(name)}</span></button>`).join("")}</div>`;
+  const rows = html => html ? `<div class="rows">${html}</div>` : "";
+  const pages = {};
+  function paged(name, items, render) {
+    const size = name === "recent" ? 3 : state.libraryPageSize;
+    const count = Math.ceil(items.length / size);
+    const page = pages[name] = Math.max(1, Math.min(count, pages[name] || 1));
+    const start = (page - 1) * size;
+    const content = items.slice(start, start + size).map((item, i) => render(item, start + i)).join("");
+    const controls = count > 1 ? `<div class="paging">
+      <button data-page="${name}" data-step="-1" ${page === 1 ? "disabled" : ""}>上一页</button>
+      <span>${page} / ${count}</span>
+      <button data-page="${name}" data-step="1" ${page === count ? "disabled" : ""}>下一页</button></div>` : "";
+    return (name === "artists" ? `<div class="tiles">${content}</div>` : rows(content)) + controls;
+  }
+  function songInfo(song, key, meta, status = "", rank = "") {
+    const image = song.coverUrl ? `<img loading="lazy" decoding="async" alt="" referrerpolicy="no-referrer" src="${encode(song.coverUrl)}">` : "";
+    return `<button class="song-info" data-song="${encode(song.id)}" data-key="detail-${encode(key)}" aria-label="${encode(song.title)}，歌曲详情">
+      ${rank ? `<span class="rank">${rank}</span>` : ""}
+      <span class="cover">${icon("disc")}${image}</span>
+      <span class="song-copy"><strong>${encode(song.title)}</strong><small>${encode(meta)}</small>
+      ${status ? `<span class="phone">${encode(status)}</span>` : ""}</span></button>`;
+  }
+  function songRow(song, options = {}) {
+    const id = encode(song.id);
+    const key = options.key || song.id;
+    const ready = songHasPlayableMedia(song);
+    const preparing = state.tasks.some(t => t.songId === song.id && activeTask(t));
+    const availability = ready ? (song.media.accompaniment ? "已就绪" : "仅原唱") : (preparing ? "准备中" : "未下载");
+    const status = options.status || availability;
+    const text = ready || preparing ? "点歌" : "下载并点歌";
+    const meta = `${artist(song)} · ${duration(song)}`;
+    return `<article class="row">
+      ${songInfo(song, key, meta, status, options.rank)}
+      <span class="state">${encode(status)}</span>
+      <button class="primary" data-order="${id}" data-key="order-${encode(key)}">${text}</button>
+      ${options.library && !isGuestRoom() ? `<button class="action" data-delete-song="${id}" data-key="delete-${id}">删除</button>` : ""}
+      </article>`;
+  }
+  const ranked = () => state.ranking.filter(item => getSong(item.songId));
+  const rankRow = (entry, index) => songRow(getSong(entry.songId), {
+    status:`唱过 ${entry.count} 次`, rank:index + 1, key:`rank-${entry.songId}`
+  });
+  function renderHome() {
+    const recent = state.history;
+    const top = ranked();
+    let content = "";
+    if (!top.length && !recent.length) {
+      content = `<h2>${icon("search")}搜索建议</h2><p>搜歌点唱后，这里会显示最近唱过的歌和本地常唱。</p>${tiles(suggestions)}`;
+    } else {
+      if (recent.length) content += `<h2>${icon("recent")}最近唱过</h2>` + paged("recent", recent, entry =>
+        !getSong(entry.songId) ? `<article class="row"><div class="song-copy">歌曲已从曲库删除<small>${encode(entry.singer)} · 唱过</small></div><button data-search="">去搜歌</button></article>` :
+        songRow(getSong(entry.songId), {
+          key:entry.id,
+          status:`${entry.singer} · ${{ singing:"正在唱", finished:"已唱完", played:"唱过" }[entry.status]}`
+        }));
+      if (top.length) content += `<h2>${icon("chart")}本地常唱</h2>` + rows(top.slice(0,5).map(rankRow).join(""));
+    }
+    paint("#homeLists", content);
+  }
+  function renderArtists() {
+    const counts = new Map();
+    state.songs.forEach(song => {
+      if (song.artist) counts.set(song.artist, (counts.get(song.artist) || 0) + 1);
+    });
+    const names = Array.from(counts.keys()).sort((a,b) => a.localeCompare(b,"zh"));
+    paint("#artistGrid", names.length ? paged("artists", names, name =>
+      `<button data-search="${encode(name)}" data-key="artist-${encode(name)}">${icon("artist")}<span>${encode(name)}</span><small>${counts.get(name)} 首</small></button>`) :
+      `<p>曲库还没有歌手，选个名字搜歌吧。</p><h2>搜索建议</h2>${tiles(suggestions)}`);
+  }
+  let remoteSearchTimer;
+  function renderSearchResults() {
+    const query = $("#pageSearchInput").value.trim().toLowerCase();
+    const local = state.songs.filter(s => [s.title,s.artist,s.sourceOwner,s.bvid].join(" ").toLowerCase().includes(query));
+    const localVideos = new Set(local.map(song => song.bvid));
+    const remote = state.remoteSongs.filter(song => !localVideos.has(song.bvid));
+    const total = local.length + remote.length;
+    const message = state.searchLoading ? "正在搜歌…" : state.searchError ||
+      (query.length < 2 ? "输入至少两个字可搜索更多歌曲。" : `找到 ${total} 首`);
+    setText("#searchConnection", message);
+    let content = local.length ? `<h2>本地曲库</h2>${paged("local", local, song => songRow(song))}` : "";
+    if (remote.length) content += `<h2>在线歌曲</h2>${paged("remote", remote, song => songRow(song))}`;
+    if (!total && !state.searchLoading) content += empty(state.searchError ? "可换个歌名搜索本地曲库。" : "没搜到，换个歌名试试。", "重新搜歌");
+    paint("#searchResults", content);
+  }
+  function search(value, immediate = false, saved = null) {
     clearTimeout(remoteSearchTimer);
-    // Invalidate an older Bilibili request so it cannot repaint the just-reset
-    // phone page after the user has already started looking for the next song.
-    state.searchRequestToken += 1;
-    state.searchLoading = false;
+    const query = value.trim(), token = ++state.searchRequestToken;
+    pages.remote = pages.local = 1;
     state.searchError = "";
     state.remoteSongs = [];
-    state.remoteTotal = 0;
-    state.readyFilter = "all";
-    state.selectedSong = null;
-    const input = $("#pageSearchInput");
-    if (input) input.value = "";
-    if ($("#globalSearch")) $("#globalSearch").value = "";
-    setSearchConnection("", "已加入后台准备，可继续搜索下一首歌");
+    state.searchLoading = query.length >= 2;
+    if ($("#pageSearchInput").value !== value) $("#pageSearchInput").value = value;
+    navigate(query ? "search" : "home", { search:!saved, back:!!saved || !query, saved });
+    if (!saved) $("#main-content").scrollTop = 0;
+    if (!query) return;
     renderSearchResults();
-    window.requestAnimationFrame(() => {
-      input?.focus({ preventScroll: true });
+    if (!state.searchLoading) return;
+    remoteSearchTimer = setTimeout(async () => {
+      try {
+        const params = queryParams({ q:query, page:1, page_size:24 });
+        const payload = await requestApi(`/api/bilibili/search?${params}`);
+        if (token !== state.searchRequestToken) return;
+        state.remoteSongs = payload.results.map(item => normalizeSong({
+          ...item, remote:true, id:`remote-${item.bvid}-${item.page || 1}`
+        }));
+      } catch {
+        if (token === state.searchRequestToken) state.searchError = "在线搜索失败，请检查网络后再搜。";
+      } finally {
+        if (token === state.searchRequestToken) {
+          state.searchLoading = false;
+          renderSearchResults();
+        }
+      }
+    }, immediate ? 0 : 420);
+  }
+  const activeTask = task => ["running","waiting","queued","pending","cancelling"].includes(task.status);
+  function renderLibrary() {
+    const tasks = state.tasks.filter(t => activeTask(t) || t.canRetry || t.status === "failed");
+    tasks.sort((a,b) => Number(activeTask(b)) - Number(activeTask(a)));
+    paint("#taskList", !tasks.length ? `<p>暂无准备中的歌曲</p>` : paged("tasks", tasks, task => {
+      const song = getSong(task.songId);
+      const action = task.canRetry ? "retry" : task.canCancel ? "cancel" : "";
+      const stage = { downloading:"下载中", separating:"生成伴奏", decoding:"读取音频", encoding:"保存中", validating:"检查中" };
+      const progress = Math.min(100, Math.max(0, Number(task.progress) || 0));
+      const message = activeTask(task) ? `${stage[task.phase] || "准备中"} · ${progress}%` : task.status === "cancelled" ? "已取消" : "准备失败";
+      return `<article class="row"><div class="song-copy"><strong>${encode(song?.title || task.title || "歌曲已移除")}</strong>
+        <small>${message}</small><div class="track"><i style="transform:scaleX(${progress/100})"></i></div></div>
+        ${action && !isGuestRoom() ? `<button data-job-id="${encode(task.id)}" data-key="job-${encode(task.id)}" data-job-action="${action}">${action === "retry" ? "重试" : "取消"}</button>` : ""}</article>`;
+    }));
+    const songs = state.songs.slice();
+    const sort = state.librarySort;
+    if (sort === "title") songs.sort((a,b) => a.title.localeCompare(b.title,"zh"));
+    if (sort === "artist") songs.sort((a,b) => artist(a).localeCompare(artist(b),"zh"));
+    if (sort === "recent") songs.sort((a,b) => b.createdAt - a.createdAt);
+    paint("#libraryList", songs.length ? paged("library", songs, song => songRow(song, { library:true })) :
+      empty("曲库还没有歌，搜一首下载吧。"));
+  }
+  function renderQueue() {
+    const pending = pendingQueueItems(), song = currentSong();
+    setText("#queueCount", String(pending.length));
+    const clear = $("#clearQueueButton");
+    if (!pending.length && document.activeElement === clear) place($("#pageSearchInput"));
+    clear.hidden = !pending.length;
+    paint("#queueNow", song ? `<div class="row">${songInfo(song,"current",`${state.currentSinger} · ${artist(song)}`)}</div>` : `<p>还没开始演唱</p>`);
+    paint("#queueList", pending.length ? paged("queue", pending, entry => {
+      const item = getSong(entry.songId), id = encode(entry.id);
+      const meta = `${entry.singer} · ${item && songHasPlayableMedia(item) ? "已就绪" : "未就绪"}`;
+      return `<article class="row">${item ? songInfo(item,entry.id,meta) : "<strong>曲库中找不到这首歌</strong>"}
+        <div class="actions">
+        ${!isGuestRoom() && songHasPlayableMedia(item) ? `<button data-sing="${id}" data-key="sing-${id}">演唱</button>` : ""}
+        ${!isGuestRoom() ? `<button data-priority="${id}" data-key="move-${id}">置顶</button>` : ""}
+        ${!isGuestRoom() || entry.isOwn ? `<button data-remove="${id}" data-key="remove-${id}">删除</button>` : ""}
+        </div></article>`;
+    }) : empty("还没有待唱歌曲", "去点歌"));
+    updateCurrentSongUi();
+  }
+  function renderView() {
+    switch (state.activeView) {
+      case "home": renderHome(); break;
+      case "artists": renderArtists(); break;
+      case "charts": {
+        const items = ranked();
+        paint("#chartList", items.length ? paged("ranking", items, rankRow) : empty("还没有开唱记录，点一首开始唱吧。"));
+        break;
+      }
+      case "library": renderLibrary(); break;
+      case "search": renderSearchResults(); break;
+      case "settings": renderStorage(); break;
+    }
+  }
+  function renderAll() {
+    const count = state.tasks.filter(activeTask).length;
+    setText("#taskBadge", String(count));
+    $("#taskBadge").hidden = !count;
+    renderView();
+    renderQueue();
+    updatePlayerUi();
+  }
+
+  async function requestApi(path, options = {}) {
+    const response = await fetch(path, {
+      ...options,
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        ...(options.headers || {})
+      }
+    }).catch(() => { throw new Error("连接失败，请重试。"); });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      setText("#diagnostic", detail.error || String(response.status));
+      const error = new Error(response.status === 403 ? "无权操作，请重新扫码。" : "请稍后重试。");
+      error.status = response.status;
+      error.payload = detail;
+      throw error;
+    }
+    return response.json();
+  }
+
+  function activeMaxVideoHeight() {
+    const value = Number(state.maxVideoHeight);
+    return [480, 720, 1080].includes(value) ? value : 1080;
+  }
+
+  let toastTimer;
+  function showToast(title, message = "", type = "success") {
+    const toast = $("#toastRegion");
+    (activeDialog() || document.body).appendChild(toast);
+    clearTimeout(toastTimer);
+    toast.textContent = [title, message === "Failed to fetch" ? "请检查连接后重试。" : message].filter(Boolean).join(" · ");
+    toast.hidden = false;
+    toastTimer = setTimeout(() => { toast.hidden = true; }, type === "warning" ? 3500 : 2100);
+  }
+  function connection(online, error) {
+    state.apiAvailable = online;
+    root.classList.remove("awaiting");
+    $("#connection").hidden = online;
+    if (!online) setText("#connection span", [401,403].includes(error?.status)
+      ? isGuestRoom() ? "房间已过期，请重新扫码。" : "请在点歌机上打开，手机请扫码加入。"
+      : "房间已离线，请检查连接。");
+    $("#retryRoom").hidden = online;
+    if (online && (document.activeElement === document.body || document.activeElement === $("#retryRoom"))) restore();
+  }
+
+  function applyPlayerSnapshot(player, { syncPosition = false } = {}) {
+    if (!player || typeof player !== "object") return false;
+    const syncedSong = player.songId ? getSong(player.songId) : null;
+    if (!syncedSong) {
+      resetCurrent();
+      return false;
+    }
+    const songChanged = Boolean(
+      syncedSong.id !== state.currentSongId ||
+      (player.queueItemId && player.queueItemId !== state.currentQueueItemId)
+    );
+    const wasPlaying = state.playing;
+    if (songChanged) state.loadedMediaSignature = "";
+    state.currentSongId = syncedSong.id;
+    state.duration = Number(syncedSong.durationSeconds || state.duration || 1);
+    if (Object.prototype.hasOwnProperty.call(player, "queueItemId")) {
+      state.currentQueueItemId = String(player.queueItemId || "");
+    }
+    if (Object.prototype.hasOwnProperty.call(player, "singer")) {
+      state.currentSinger = String(player.singer || "本桌");
+    }
+    if (player.status) state.playing = player.status !== "paused";
+    if (player.mode) state.originalMode = player.mode === "original";
+    if (syncedSong && !syncedSong.media?.accompaniment) state.originalMode = true;
+    if (syncedSong && !syncedSong.media?.original) state.originalMode = false;
+    const local = !songChanged && engine.song && !isGuestRoom();
+    // A room snapshot stores a command position, not a ticking clock. A queue
+    // refresh or an echo of our own play command must never rewind the master.
+    const position = Number(player.positionSeconds);
+    if (songChanged || (syncPosition && (!local || !wasPlaying || !state.playing || roomSeek))) {
+      if (Number.isFinite(position)) state.elapsed = Math.max(0, position);
+    }
+    if (local) {
+      if (engine.setMode(state.originalMode ? "original" : "accompaniment") === false) {
+        state.originalMode = engine.song.mode === "original";
+      }
+      if (wasPlaying && !state.playing) engine.pause();
+      if (syncPosition && (roomSeek || !wasPlaying || !state.playing) && Number.isFinite(position)
+          && Math.abs(engine.getPositionMs() / 1000 - position) > (roomSeek ? 0.5 : 0.1)) {
+        engine.seekTo(position * 1000);
+      }
+      if (!wasPlaying && state.playing) engine.play();
+    }
+    roomSeek = false;
+    return songChanged;
+  }
+
+  function applyRoomSnapshot(snapshot, { syncPlayer = false } = {}) {
+    if (!snapshot || typeof snapshot !== "object") return false;
+    if (snapshot.revision < state.roomRevision) return false;
+    if (snapshot.history) state.history = snapshot.history.filter(item =>
+      ["singing","played","finished"].includes(item.status));
+    if (snapshot.ranking) state.ranking = snapshot.ranking;
+    if (snapshot.room?.id) state.roomId = String(snapshot.room.id);
+    const revision = Number(snapshot.revision ?? snapshot.room?.revision);
+    if (Number.isInteger(revision) && revision >= 0) {
+      state.roomRevision = revision;
+    }
+    const eventId = Number(snapshot.eventId);
+    if (Number.isInteger(eventId) && eventId >= 0) {
+      state.roomEventId = Math.max(state.roomEventId, eventId);
+    }
+    const playerChanged = syncPlayer
+      ? applyPlayerSnapshot(snapshot.player, { syncPosition: true })
+      : false;
+    if (Array.isArray(snapshot.queue)) state.queue = snapshot.queue;
+    return playerChanged;
+  }
+
+  function applyRoomCommand(payload, { syncPlayer = true } = {}) {
+    const snapshot = payload?.snapshot || payload;
+    return applyRoomSnapshot(snapshot, { syncPlayer });
+  }
+
+  let catalogSignature = "", taskSignature = "", lastSnapshot = "";
+  function normalizeBootstrap(payload) {
+    if (payload.revision < state.roomRevision) return;
+    const songData = JSON.stringify(payload.songs);
+    const taskData = JSON.stringify(payload.tasks);
+    const version = JSON.stringify([payload.revision, payload.player, payload.queue, payload.history, payload.ranking]);
+    const changed = catalogSignature !== songData || taskSignature !== taskData || lastSnapshot !== version;
+    state.storage = payload.storage;
+    if (state.activeView === "settings") renderStorage();
+    if (!changed && !roomSeek) return;
+    if (songData !== catalogSignature) indexSongs(payload.songs || []);
+    state.tasks = payload.tasks || [];
+    catalogSignature = songData;
+    taskSignature = taskData;
+    lastSnapshot = pendingControls ? "" : version;
+    const playerChanged = applyRoomSnapshot(payload, { syncPlayer:!pendingControls });
+    if (playerChanged && !isGuestRoom()) {
+      loadPlayerMedia(currentSong());
+      loadStoredLyrics(currentSong());
+    }
+    renderAll();
+  }
+  let bootstrapRequest;
+  async function refreshBootstrap() {
+    if (bootstrapRequest) return bootstrapRequest;
+    bootstrapRequest = (async () => {
+      const payload = await requestApi(roomApiPath("/snapshot"));
+      if (!Array.isArray(payload.songs)) throw new Error("曲库加载失败");
+      const recovered = !state.apiAvailable;
+      connection(true);
+      normalizeBootstrap(payload);
+      connectRoomEvents();
+      if (recovered && !isGuestRoom()) {
+        updateJoinDialog();
+        if (state.activeView === "settings") loadStorageVolumes({quiet:true});
+      }
+    })();
+    try { await bootstrapRequest; }
+    catch (error) { connection(false, error); throw error; }
+    finally { bootstrapRequest = null; }
+  }
+  async function bootstrap() {
+    try {
+      await establishGuestRoomSession();
+      await refreshBootstrap();
+    } catch (error) {
+      connection(false, error);
+      renderAll();
+    }
+  }
+  async function establishGuestRoomSession() {
+    if (!isGuestRoom()) return;
+    const url = new URL(window.location.href);
+    const joinToken = url.searchParams.get("join");
+    if (!joinToken) return;
+    const payload = await requestApi(roomApiPath("/join"), {
+      method: "POST",
+      body: JSON.stringify({
+        join_token: joinToken,
+        display_name: "手机用户"
+      })
     });
+    if (payload?.snapshot) {
+      normalizeBootstrap(payload.snapshot);
+    }
+    // A QR token is short-lived credentials, not a bookmark.  Once it has
+    // exchanged for the HttpOnly room session cookie, remove it from history.
+    url.searchParams.delete("join");
+    window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
   }
 
-  function renderCharts() {
-    const list = $("#chartList");
-    if (!list) return;
-    list.innerHTML = [...state.songs]
-      .sort((a, b) => Number(b.plays || 0) - Number(a.plays || 0))
-      .slice(1, 8)
-      .map((song, index) => {
-        const rank = index + 2;
-        const change = index % 3 === 1
-          ? `<span class="rank-change down">↓ 1</span>`
-          : `<span class="rank-change">↑ ${index % 2 + 1}</span>`;
-        return `
-          <article class="chart-row">
-            <div class="chart-rank ${rank < 4 ? "top" : ""}">${String(rank).padStart(2, "0")}${change}</div>
-            <div class="result-cover ${song.coverUrl ? "has-image" : ""}" style="${colorStyle(song)}">${coverImage(song)}</div>
-            <div class="chart-song">
-              <strong>${encode(song.title)}</strong>
-              <small>${encode(song.artist)}</small>
-            </div>
-            <span class="ready-state ${song.ready ? "" : "remote"}">${song.ready ? "已就绪" : "需处理"}</span>
-            <span class="chart-count">${Number(song.plays || 0)} 次</span>
-            <button class="result-add" type="button" data-add-song="${encode(song.id)}" aria-label="点唱 ${encode(song.title)}">＋</button>
-          </article>`;
-      }).join("");
+  function scheduleRoomSnapshotRefresh() {
+    if (roomSnapshotRefreshTimer) return;
+    roomSnapshotRefreshTimer = window.setTimeout(() => {
+      roomSnapshotRefreshTimer = null;
+      if (bootstrapRequest) scheduleRoomSnapshotRefresh();
+      else refreshBootstrap().catch(() => {});
+    }, 80);
   }
 
-  function renderArtists(initial = state.activeArtistInitial) {
-    const grid = $("#artistGrid");
-    if (!grid) return;
-    const filtered = initial === "all"
-      ? artists
-      : artists.filter((artist) => artist.initial === initial);
-    if (!filtered.length) {
-      grid.innerHTML = `
-        <div class="artist-empty">
-          <span aria-hidden="true">${encode(initial)}</span>
-          <strong>暂无该首字母歌手</strong>
-          <small>试试其他字母，或返回“热门”查看全部歌手。</small>
-        </div>`;
+  function connectRoomEvents() {
+    if (!("WebSocket" in window)) return;
+    if (!state.apiAvailable || roomSocket?.readyState === WebSocket.OPEN
+      || roomSocket?.readyState === WebSocket.CONNECTING) return;
+    window.clearTimeout(roomSocketReconnectTimer);
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const endpoint = new URL(
+      roomApiPath(`/events?after=${encodeURIComponent(state.roomEventId || 0)}`),
+      window.location.origin
+    );
+    endpoint.protocol = protocol;
+    let socket;
+    try {
+      socket = new WebSocket(endpoint.toString());
+    } catch {
+      // Some embedded browsers allow HTTP but disable WebSockets. Keep polling.
       return;
     }
-    grid.innerHTML = filtered.map((artist, index) => `
-      <button class="artist-card" type="button" data-artist="${encode(artist.name)}" style="--artist-a:${artist.colors[0]};--artist-b:${artist.colors[1]};--artist-glow:${artist.glow};--artist-index:${index}">
-        <span class="artist-count">${artist.songs} 首</span>
-        <span class="artist-portrait" aria-hidden="true">
-          <span class="artist-fallback">${encode(artist.name === "BEYOND" ? "BE" : artist.name.slice(0, 2))}</span>
-          <img class="artist-portrait-image" src="${encode(artist.portraitUrl)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">
-        </span>
-        <strong>${encode(artist.name)}</strong>
-        <small>查看全部歌曲 →</small>
-      </button>`).join("");
+    roomSocket = socket;
+    socket.addEventListener("message", (event) => {
+      try {
+        const payload = JSON.parse(event.data);
+        if (payload.type === "ready") {
+          state.roomEventId = Math.max(state.roomEventId, Number(payload.eventId) || 0);
+          if (Number(payload.revision) > state.roomRevision) scheduleRoomSnapshotRefresh();
+          return;
+        }
+        if (payload.type === "event" && payload.event) {
+          state.roomEventId = Math.max(state.roomEventId, Number(payload.event.id) || 0);
+
+          if (payload.event.type === "player.changed" &&
+              ["seek", "replay"].includes(payload.event.payload?.action)) roomSeek = true;
+          scheduleRoomSnapshotRefresh();
+        }
+      } catch {
+        // A malformed frame must not tear down the local player UI; the
+        // ordinary snapshot fallback will repair state on the next interval.
+      }
+    });
+    socket.addEventListener("close", () => {
+      if (roomSocket === socket) roomSocket = null;
+      if (!state.apiAvailable) return;
+      roomSocketReconnectTimer = window.setTimeout(connectRoomEvents, 1500);
+    });
+    socket.addEventListener("error", () => socket.close());
   }
 
-  function librarySizeBytes(value) {
-    const match = String(value || "")
-      .trim()
-      .toUpperCase()
-      .match(/([\d.]+)\s*(B|KB|MB|GB|TB)\b/);
-    if (!match) return 0;
-    const multipliers = {
-      B: 1,
-      KB: 1024,
-      MB: 1024 ** 2,
-      GB: 1024 ** 3,
-      TB: 1024 ** 4
-    };
-    return Number(match[1]) * (multipliers[match[2]] || 0);
+  function currentJoinUrl() {
+    return String(state.joinUrl || "").trim();
+  }
+
+  function isLoopbackUrl(value) {
+    if (!value) return true;
+    try {
+      return /^(localhost|127(?:\.\d{1,3}){3}|::1)$/i.test(new URL(value).hostname);
+    } catch {
+      return true;
+    }
+  }
+
+  async function updateJoinDialog() {
+    if (isGuestRoom()) return;
+    setText(".join-hint", "正在获取二维码…");
+    state.joinUrl = "";
+    try {
+      const payload = await requestApi("/api/room");
+      state.joinUrl = String(payload.joinUrl || "");
+      state.joinExpiresAt = Number(payload.expiresAt || 0) * 1000;
+    } catch {
+      // Leave the refresh action available.
+    }
+    const available = state.joinUrl && !isLoopbackUrl(state.joinUrl);
+    if (!available) state.joinExpiresAt = Date.now() + 60000;
+    const url = `/api/join-qr.svg?t=${Date.now()}`;
+    const message = available ? "手机连上同一 Wi-Fi 后扫码加入。" : "请先连接 Wi-Fi，再刷新二维码。";
+    setText("#joinSummary", message);
+    setText(".join-hint", message);
+    $("#copyJoinUrl").hidden = !available;
+    for (const image of $$("#homeQr,.join-qr-image")) {
+      image.hidden = !available;
+      if (available) image.src = url;
+    }
+  }
+  function openSongDialog(song) {
+    if (!song) return;
+    state.selectedSong = song;
+    setText("#songDialogTitle", song.title);
+    setText("#songDialogArtist", `${artist(song)} · ${duration(song)}`);
+    const ready = songHasPlayableMedia(song);
+    const preparing = state.tasks.some(t => t.songId === song.id && activeTask(t));
+    setText("#songDialogQuality", ready ? "已就绪" : preparing ? "正在准备，完成后就能唱。" : "这首歌还没下载，约需几分钟。");
+    $("#startSongButton").hidden = !ready;
+    $("#openLyricsButton").hidden = song.remote;
+    setText("#confirmAddSongButton", ready || preparing ? "点歌" : "下载并点歌");
+    openDialog($("#songDialog"));
+  }
+  function reportRoomError(error) {
+    if (error.payload?.snapshot) {
+      applyConflict(error.payload.snapshot);
+      showToast("已点有变化，请再试一次。", "", "warning");
+    } else {
+      if (!error.status) connection(false, error);
+      showToast("操作未完成", error.message, "warning");
+    }
+  }
+  function applyConflict(snapshot) {
+    const changed = applyRoomCommand(snapshot);
+    if (changed && !isGuestRoom()) {
+      loadPlayerMedia(currentSong());
+      loadStoredLyrics(currentSong());
+    }
+    renderAll();
+  }
+  const orders = new Set();
+  async function orderSong(song, singer = "本桌") {
+    if (!song || orders.has(song.id)) return;
+    if (!state.apiAvailable) return showToast("房间已离线，请先重试。");
+    orders.add(song.id);
+    try {
+      let target = song;
+      if (!songHasPlayableMedia(song) && !state.tasks.some(t => t.songId === song.id && activeTask(t))) {
+        showToast("正在准备", song.title);
+        const imported = await requestApi("/api/imports", {
+          method:"POST", body:JSON.stringify({
+            source:song.bvid, page:Number(song.page || 1), title:song.title,
+            artist:song.artist || "", withVideo:true, prepareStems:true,
+            hasEmbeddedLyrics:Boolean(song.hasEmbeddedLyrics), maxVideoHeight:activeMaxVideoHeight()
+          })
+        });
+        target = normalizeSong(imported.song);
+        if (!byId.has(target.id)) state.songs.unshift(target);
+        byId.set(target.id, target);
+      }
+      const payload = await requestApi(roomApiPath("/queue"), {
+        method:"POST", body:JSON.stringify({ songId:target.id, singer, ...roomCommandFields() })
+      });
+      applyRoomCommand(payload, { syncPlayer:false });
+      renderAll();
+      if (activeDialog() === $("#songDialog") && state.selectedSong === song) closeDialog($("#songDialog"));
+      showToast(songHasPlayableMedia(target) ? "已点歌" : "已点歌，正在准备", target.title);
+      if (!songHasPlayableMedia(song)) refreshBootstrap().catch(() => {});
+    } catch (error) { reportRoomError(error); }
+    finally { orders.delete(song.id); }
+  }
+  async function editQueue(id, move = false) {
+    if (!state.apiAvailable) return showToast("房间已离线，请先重试。");
+    if (!id && !await confirmAction("清空所有待唱歌曲？正在唱的歌会继续播放。")) return;
+    if (move && state.queue[0]?.id === id) return showToast("已经在第一位。");
+    const path = roomApiPath("/queue" + (id ? "/" + encodeURIComponent(id) : ""));
+    try {
+      const payload = await requestApi(move ? path : `${path}?${roomCommandQuery()}`, move ?
+        { method:"PATCH", body:JSON.stringify({ action:"priority", ...roomCommandFields() }) } : { method:"DELETE" });
+      if (move) pages.queue = 1;
+      applyRoomCommand(payload, { syncPlayer:false });
+      renderQueue();
+      showToast(move ? "已置顶" : id ? "已删除" : "已清空待唱");
+    } catch (error) { reportRoomError(error); }
   }
 
   function formatStorageBytes(value) {
@@ -1118,138 +1096,35 @@
     return `${amount.toFixed(digits)} ${units[unitIndex]}`;
   }
 
-  function storagePercentage(bytes, totalBytes) {
-    if (!(totalBytes > 0)) return "0%";
-    const percentage = Math.max(0, Math.min(100, Number(bytes) / totalBytes * 100));
-    return `${percentage.toFixed(3)}%`;
-  }
-
-  function setStorageSegments(segments) {
-    const ring = $("#storageRing");
-    ["video", "audio", "other", "free"].forEach((name) => {
-      const value = segments[name] || "0%";
-      ring?.style.setProperty(`--storage-${name}`, value);
-      const segment = $(`#storage${name[0].toUpperCase()}${name.slice(1)}Segment`);
-      segment?.style.setProperty("--storage-segment", value);
-    });
-  }
-
   function renderStorage() {
-    const freePercent = $("#storageFreePercent");
-    const available = $("#storageAvailable");
-    const details = $("#storageDetails");
-    const summary = state.storage;
-    const totalBytes = Math.max(0, Number(summary?.totalBytes) || 0);
-    const mode = String(summary?.mode || "");
-    const displayName = String(summary?.displayName || "当前存储");
-    if (mode === "offline" || summary?.mounted === false) {
-      setStorageSegments({});
-      if (freePercent) freePercent.textContent = "离线";
-      if (available) available.textContent = "已选择的曲库硬盘未连接";
-      if (details) {
-        details.textContent = `${displayName} 已离线；应用不会偷偷改用内置存储。重新插入原硬盘后重启即可恢复。`;
-      }
-      return;
-    }
-    if (!totalBytes) {
-      setStorageSegments({});
-      if (freePercent) freePercent.textContent = "—";
-      if (available) {
-        available.textContent = state.apiAvailable
-          ? "暂时无法读取存储信息"
-          : "本机服务未连接";
-      }
-      if (details) {
-        details.textContent = "启动本机服务后会显示设备实际可用空间和曲库占用。";
-      }
-      return;
-    }
-
-    const freeBytes = Math.min(totalBytes, Math.max(0, Number(summary.freeBytes) || 0));
-    const usedBytes = Math.min(
-      totalBytes,
-      Math.max(0, Number(summary.usedBytes) || totalBytes - freeBytes)
-    );
-    const videoBytes = Math.min(usedBytes, Math.max(0, Number(summary.videoBytes) || 0));
-    const audioBytes = Math.min(
-      Math.max(0, usedBytes - videoBytes),
-      Math.max(0, Number(summary.audioBytes) || 0)
-    );
-    const otherBytes = Math.max(0, usedBytes - videoBytes - audioBytes);
-    const availablePercent = freeBytes / totalBytes * 100;
-    setStorageSegments({
-      video: storagePercentage(videoBytes, totalBytes),
-      audio: storagePercentage(audioBytes, totalBytes),
-      other: storagePercentage(otherBytes, totalBytes),
-      free: storagePercentage(freeBytes, totalBytes)
-    });
-    if (freePercent) freePercent.textContent = `${Math.round(availablePercent)}%`;
-    if (available) available.textContent = `${formatStorageBytes(freeBytes)} 可用`;
-    if (details) {
-      const songCount = Math.max(0, Number(summary.cachedSongCount) || 0);
-      const location = mode === "internal-temporary"
-        ? `${displayName}（临时模式）`
-        : displayName;
-      details.textContent = `${location} · 已缓存 ${songCount} 首 · 视频 ${formatStorageBytes(videoBytes)} · 音轨 ${formatStorageBytes(audioBytes)} · 其他已用 ${formatStorageBytes(otherBytes)}`;
-    }
-    const titles = {
-      video: `曲库视频：${formatStorageBytes(videoBytes)}`,
-      audio: `曲库音轨：${formatStorageBytes(audioBytes)}`,
-      other: `设备其他已用：${formatStorageBytes(otherBytes)}`,
-      free: `可用空间：${formatStorageBytes(freeBytes)}`
-    };
-    Object.entries(titles).forEach(([name, title]) => {
-      $(`#storage${name[0].toUpperCase()}${name.slice(1)}Segment`)?.setAttribute("title", title);
-    });
+    const data = state.storage;
+    const offline = data?.mode === "offline" || data?.mounted === false;
+    setText("#storageAvailable", offline ? "硬盘离线，请重新连接。" :
+      data?.totalBytes ? formatStorageBytes(data.freeBytes) + " 可用" : "暂时无法读取存储空间。");
+    setText("#storageDetails", data?.totalBytes ?
+      `已下载 ${data.cachedSongCount || 0} 首 · 视频 ${formatStorageBytes(data.videoBytes)} · 音频 ${formatStorageBytes(data.audioBytes)}` : "");
   }
-
   function renderStorageVolumes() {
-    const container = $("#storageVolumeList");
-    const summary = $("#storageDeviceSummary");
-    const retention = $("#storageRetentionNote p");
-    if (!container || !summary) return;
     const payload = state.storageVolumes;
-    if (!payload) {
-      container.innerHTML = '<div class="storage-volume-empty">正在读取可用存储设备…</div>';
-      return;
-    }
-    const active = payload.active && typeof payload.active === "object"
-      ? payload.active
-      : {};
-    const selectedId = String(payload.selectedVolumeId || active.volumeId || "");
-    const activeMode = String(active.mode || state.storage?.mode || "");
-    const activeName = String(active.displayName || state.storage?.displayName || "当前曲库");
-    const offline = activeMode === "offline" || active.mounted === false;
-    const temporary = activeMode === "internal-temporary";
-    summary.classList.toggle("is-offline", offline);
-    summary.classList.toggle("is-warning", temporary && !offline);
-    const summaryDetail = offline
-      ? "原硬盘未连接。曲库保持离线，不会切换到内置存储，也不会接受新下载。"
-      : temporary
-        ? "当前没有使用外置硬盘；新导入受 2 GB 曲库上限和 1 GB 安全余量保护。"
-        : "歌曲媒体、歌词、封面和清单保存在这块硬盘；小型索引留在设备内部。";
-    summary.innerHTML = `<div><span>当前曲库</span><strong>${encode(activeName)}${offline ? " · 离线" : ""}</strong><small>${encode(summaryDetail)}</small></div>`;
-
-    if (retention) {
-      retention.textContent = active.supportsKeepOnUninstall === false
-        ? "当前系统可能不支持卸载保留数据提示。卸载前请不要格式化硬盘，并先确认系统是否提供“保留应用数据”选项。"
-        : "Android 10 及以上卸载本应用时，系统会询问是否保留应用数据。选择保留后，重新安装可从硬盘清单恢复歌曲；不同品牌系统的实际提示以设备为准。";
-    }
-
+    if (!payload) return;
+    const container = $("#storageVolumeList");
+    const active = payload.active || {};
+    const selectedId = payload.selectedVolumeId || active.volumeId;
+    setText("#storageDeviceSummary", active.displayName || "");
     if (!payload.supportsSelection) {
-      container.innerHTML = '<div class="storage-volume-empty">电脑开发模式使用当前 library 目录；多硬盘选择只在 Android 一体版中提供。</div>';
+      paint("#storageVolumeList", "");
       return;
     }
     const volumes = Array.isArray(payload.volumes) ? payload.volumes : [];
     if (!volumes.length) {
-      container.innerHTML = '<div class="storage-volume-empty">没有发现可写存储设备。请连接硬盘后点击“刷新设备”。</div>';
+      paint("#storageVolumeList", '<p>请连接硬盘后刷新设备。</p>');
       return;
     }
     const currentSongCount = Math.max(
       0,
       Number(active.cachedSongCount ?? state.storage?.cachedSongCount) || 0
     );
-    container.innerHTML = volumes.map((volume) => {
+    paint("#storageVolumeList", volumes.map((volume) => {
       const id = String(volume.id || "");
       const current = id === selectedId;
       const writable = Boolean(volume.mounted && volume.writable);
@@ -1258,27 +1133,27 @@
       const space = volume.totalBytes > 0
         ? `${formatStorageBytes(volume.freeBytes)} 可用 / ${formatStorageBytes(volume.totalBytes)}`
         : "暂时无法读取容量";
-      let actions = '<span class="storage-current-chip">当前使用</span>';
+      let actions = '<span>当前使用</span>';
       if (!current) {
         const switchLabel = songCount > 0 ? "切换到此曲库" : "使用空曲库";
         const migrate = currentSongCount > 0 && songCount === 0 && volume.removable
-          ? `<button class="primary-button small" type="button" data-storage-volume="${encode(id)}" data-storage-action="migrate" data-storage-writable="${writable}">复制并切换</button>`
+          ? `<button class="primary" type="button" data-storage-volume="${encode(id)}" data-storage-action="migrate" data-storage-writable="${writable}">复制并切换</button>`
           : "";
-        actions = `${migrate}<button class="outline-button small" type="button" data-storage-volume="${encode(id)}" data-storage-action="switch" data-storage-writable="${writable}">${switchLabel}</button>`;
+        actions = `${migrate}<button type="button" data-storage-volume="${encode(id)}" data-storage-action="switch" data-storage-writable="${writable}">${switchLabel}</button>`;
       }
       return `<article class="storage-volume-card${current ? " is-current" : ""}">
-        <span class="storage-volume-icon" aria-hidden="true">${volume.removable ? "▤" : "▣"}</span>
-        <div class="storage-volume-copy"><strong>${encode(volume.displayName || type)}</strong><small>${type} · ${songCount} 首完整歌曲 · ${space}${writable ? "" : " · 当前不可写"}</small></div>
+        <div><strong>${encode(volume.displayName || type)}</strong><small>${type} · ${songCount} 首完整歌曲 · ${space}${writable ? "" : " · 当前不可写"}</small></div>
         <div class="storage-volume-actions">${actions}</div>
       </article>`;
-    }).join("");
+    }).join(""));
     $$('[data-storage-action]', container).forEach((button) => {
-      button.disabled = state.storageBusy || button.dataset.storageWritable !== "true";
+      button.disabled = button.dataset.storageWritable !== "true";
+      button.toggleAttribute("aria-busy", state.storageBusy);
     });
   }
 
   async function loadStorageVolumes({ quiet = false } = {}) {
-    if (state.sessionRole && state.sessionRole !== "host") return;
+    if (isGuestRoom()) return;
     try {
       state.storageVolumes = await requestApi("/api/storage/volumes");
       renderStorageVolumes();
@@ -1288,7 +1163,7 @@
       }
       const container = $("#storageVolumeList");
       if (container) {
-        container.innerHTML = `<div class="storage-volume-empty">${encode(error.message || "读取失败")}</div>`;
+        paint("#storageVolumeList", "<p>读取失败，请刷新设备。</p>");
       }
     }
   }
@@ -1299,7 +1174,7 @@
     const target = volumes.find((item) => String(item.id) === String(volumeId));
     if (!target) return;
     const migration = action === "migrate";
-    const confirmed = window.confirm(
+    const confirmed = await confirmAction(
       migration
         ? `把当前完整歌曲复制到“${target.displayName}”并切换吗？\n\n复制后会逐文件校验，原硬盘数据不会删除。`
         : `切换到“${target.displayName}”吗？\n\n这只切换曲库，不会复制或删除任何歌曲。`
@@ -1309,7 +1184,7 @@
     renderStorageVolumes();
     showToast(
       migration ? "正在迁移曲库" : "正在切换曲库",
-      migration ? "请保持两块硬盘连接，完成前不要退出应用。" : "正在保存硬盘 UUID。"
+      migration ? "请保持两块硬盘连接，完成前不要退出应用。" : "正在切换硬盘。"
     );
     try {
       const result = await requestApi("/api/storage/select", {
@@ -1339,331 +1214,35 @@
     }
   }
 
-  function librarySongsForDisplay() {
-    const songs = state.songs
-      .filter((song) => song.ready && songHasPlayableMedia(song));
-    if (state.librarySort === "artist") {
-      return songs.sort((left, right) => (
-        String(left.artist || "未标注歌手").localeCompare(
-          String(right.artist || "未标注歌手"),
-          "zh-Hans-CN"
-        ) || String(left.title || "").localeCompare(String(right.title || ""), "zh-Hans-CN")
-      ));
-    }
-    if (state.librarySort === "size") {
-      return songs.sort((left, right) => (
-        librarySizeBytes(right.size) - librarySizeBytes(left.size)
-        || Number(right.updatedAt || 0) - Number(left.updatedAt || 0)
-      ));
-    }
-    return songs.sort((left, right) => (
-      Number(right.updatedAt || 0) - Number(left.updatedAt || 0)
-    ));
-  }
-
-  function libraryArtistGroup(song) {
-    return String(song.artist || "").trim() || "未标注歌手";
-  }
-
-  function renderLibraryPagination({ total, page, pageCount, start, end }) {
-    const pagination = $("#libraryPagination");
-    if (!pagination) return;
-    if (!total) {
-      pagination.hidden = true;
-      pagination.innerHTML = "";
-      return;
-    }
-    const firstVisiblePage = Math.max(1, Math.min(pageCount - 4, page - 2));
-    const lastVisiblePage = Math.min(pageCount, firstVisiblePage + 4);
-    const buttons = [];
-    for (let number = firstVisiblePage; number <= lastVisiblePage; number += 1) {
-      buttons.push(`
-        <button class="library-page-button ${number === page ? "is-active" : ""}" type="button"
-          data-library-page="${number}" aria-label="第 ${number} 页" aria-current="${number === page ? "page" : "false"}">${number}</button>`);
-    }
-    pagination.hidden = false;
-    pagination.innerHTML = `
-      <small>第 ${page} / ${pageCount} 页 · 显示 ${start + 1}–${end}，共 ${total} 首</small>
-      <div class="library-page-controls">
-        <button class="library-page-button" type="button" data-library-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>上一页</button>
-        ${buttons.join("")}
-        <button class="library-page-button" type="button" data-library-page="${page + 1}" ${page >= pageCount ? "disabled" : ""}>下一页</button>
-      </div>`;
-  }
-
-  function renderLibrary() {
-    const table = $("#libraryTable");
-    if (!table) return;
-    const allSongs = librarySongsForDisplay();
-    if (!allSongs.length) {
-      table.innerHTML = `
-        <div class="result-empty">
-          <span>↓</span>
-          <strong>本地曲库还是空的</strong>
-          <small>从搜索结果导入 B站片源，完成视频缓存和伴奏生成后会显示在这里。</small>
-        </div>`;
-      renderLibraryPagination({ total: 0, page: 1, pageCount: 1, start: 0, end: 0 });
-      return;
-    }
-    const pageSize = Math.max(1, Number(state.libraryPageSize) || 12);
-    const pageCount = Math.max(1, Math.ceil(allSongs.length / pageSize));
-    const page = Math.min(Math.max(1, Number(state.libraryPage) || 1), pageCount);
-    state.libraryPage = page;
-    const start = (page - 1) * pageSize;
-    const songs = allSongs.slice(start, start + pageSize);
-    let previousArtist = "";
-    table.innerHTML = songs.map((song) => {
-      const artistGroup = state.librarySort === "artist" ? libraryArtistGroup(song) : "";
-      const groupHeading = artistGroup && artistGroup !== previousArtist
-        ? `<h3 class="library-group-heading">歌手 · ${encode(artistGroup)}</h3>`
-        : "";
-      previousArtist = artistGroup || previousArtist;
-      return `${groupHeading}
-        <article class="library-row" data-song-card="${encode(song.id)}" tabindex="0">
-          <div class="library-song">
-            <div class="result-cover ${song.coverUrl ? "has-image" : ""}" style="${colorStyle(song)}">${coverImage(song)}</div>
-            <div><strong>${encode(song.title)}</strong><small>${encode(song.artist)}</small></div>
-          </div>
-          <span class="library-cell">${encode(song.duration)}</span>
-          <span class="library-cell">${encode(song.quality.split(" · ")[0])}</span>
-          <span class="library-cell media-ok">${song.media?.video ? "视频 + 双音轨" : "双音轨"}</span>
-          <span class="library-cell">${encode(song.size || "本地缓存")}</span>
-          <button class="library-delete" type="button" data-delete-song="${encode(song.id)}" aria-label="删除 ${encode(song.title)}">删除</button>
-        </article>`;
-    }).join("");
-    renderLibraryPagination({
-      total: allSongs.length,
-      page,
-      pageCount,
-      start,
-      end: Math.min(start + pageSize, allSongs.length)
-    });
-  }
-
-  function renderTasks() {
-    const mediaProcessing = state.tasks.some(
-      (task) => task.status === "running"
-        && ["decoding", "separating", "encoding", "validating"].includes(task.phase)
-    );
-    document.documentElement.classList.toggle("is-media-processing", mediaProcessing);
-    const list = $("#taskList");
-    if (!list) return;
-    if (!state.tasks.length) {
-      list.innerHTML = `
-        <div class="result-empty">
-          <span>✓</span>
-          <strong>当前没有处理任务</strong>
-          <small>从搜索页导入 B站片源后，可在这里查看下载和音轨生成进度。</small>
-        </div>`;
-    } else {
-      list.innerHTML = state.tasks.map((task) => {
-      const song = getSong(task.songId) || state.songs[0];
-      const canRetry = Boolean(task.canRetry) && String(task.id).startsWith("job-");
-      const canCancel = Boolean(task.canCancel) && String(task.id).startsWith("job-");
-      const action = canRetry
-        ? `<button class="task-action" type="button" data-job-action="retry" data-job-id="${encode(task.id)}">重试</button>`
-        : canCancel
-          ? `<button class="task-action" type="button" data-job-action="cancel" data-job-id="${encode(task.id)}">取消</button>`
-          : `<span class="task-action-placeholder" aria-hidden="true">—</span>`;
-      return `
-        <article class="task-row">
-          <div class="result-cover ${song.coverUrl ? "has-image" : ""}" style="${colorStyle(song)}">${coverImage(song)}</div>
-          <div class="task-main">
-            <strong>${encode(song.title)}</strong>
-            <small>${encode(song.artist)} · ${encode(song.bvid || "B站片源")} · 第 ${Number(task.attempt || 1)} 次</small>
-          </div>
-          <div class="task-progress-cell">
-            <div class="task-progress-label"><span>${encode(task.stage)}</span><strong>${task.progress}%</strong></div>
-            <div class="task-progress-track"><i style="width:${Math.max(0, Math.min(100, task.progress))}%"></i></div>
-          </div>
-          <span class="task-stage ${["failed", "cancelled"].includes(task.status) ? "failed" : ""}">${statusText(task.status)}</span>
-          <span class="task-time">${encode(task.eta)}</span>
-          ${action}
-        </article>`;
-      }).join("");
-    }
-    const running = state.tasks.filter((task) => task.status === "running").length;
-    const counts = [
-      running,
-      state.tasks.filter((task) => task.status === "waiting").length,
-      state.tasks.filter((task) => ["done", "completed"].includes(task.status)).length,
-      state.tasks.filter((task) => ["failed", "cancelled"].includes(task.status)).length
-    ];
-    $$(".task-summary > div > strong").forEach((element, index) => {
-      element.textContent = String(counts[index] || 0);
-    });
-    $("#taskBadge").textContent = String(running);
-    $("#taskBadge").hidden = running === 0;
-  }
-
-  function statusText(status) {
-    return {
-      running: "处理中",
-      waiting: "等待中",
-      completed: "已完成",
-      done: "已完成",
-      failed: "需重试",
-      cancelled: "已取消"
-    }[status] || status;
-  }
-
-  function queueSong(queueItem) {
-    return getSong(queueItem.songId) || state.songs[0];
-  }
-
-  function renderQueue() {
-    const list = $("#queueList");
-    if (!list) return;
-    const pendingItems = pendingQueueItems();
-    const queueCount = String(pendingItems.length);
-    const desktopCount = $("#queueCount");
-    if (desktopCount) desktopCount.textContent = queueCount;
-    ["#mobileQueueCount", "#guestQueueCount"].forEach((selector) => {
-      const badge = $(selector);
-      if (!badge) return;
-      badge.textContent = queueCount;
-      badge.hidden = pendingItems.length === 0;
-    });
-    if (!pendingItems.length) {
-      list.innerHTML = `
-        <div class="queue-empty">
-          <span>♫</span>
-          <strong>还没有人点歌</strong>
-          <small>从推荐或搜索里选一首吧。</small>
-        </div>`;
-      return;
-    }
-    list.innerHTML = pendingItems.map((item, index) => {
-      const song = queueSong(item);
-      const canManage = !isGuestRoom() || state.sessionRole === "host";
-      const canRemove = canManage || Boolean(item.isOwn);
-      return `
-        <article class="queue-item" data-queue-id="${encode(item.id)}">
-          <span class="queue-position">${String(index + 1).padStart(2, "0")}</span>
-          <span class="queue-thumb" style="${colorStyle(song)}"></span>
-          <div class="queue-copy">
-            <strong>${encode(song.title)}</strong>
-            <small><b>${encode(item.singer)}</b> · ${encode(song.artist)}</small>
-          </div>
-          <div class="queue-actions">
-            ${canManage ? `<button type="button" data-move-queue="${encode(item.id)}" aria-label="优先演唱 ${encode(song.title)}">↑</button>` : ""}
-            ${canRemove ? `<button type="button" data-remove-queue="${encode(item.id)}" aria-label="移除 ${encode(song.title)}">×</button>` : ""}
-          </div>
-        </article>`;
-    }).join("");
-  }
-
-  function renderAll() {
-    renderRecommended();
-    renderSearchResults();
-    renderCharts();
-    renderArtists();
-    renderStorage();
-    renderStorageVolumes();
-    renderLibrary();
-    renderTasks();
-    renderQueue();
-  }
-
-  async function requestApi(path, options = {}) {
-    const response = await fetch(path, {
-      ...options,
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json",
-        ...(options.headers || {})
-      }
-    });
-    if (!response.ok) {
-      const detail = await response.json().catch(() => ({}));
-      const error = new Error(detail.error || `请求失败（${response.status}）`);
-      error.status = response.status;
-      error.payload = detail;
-      throw error;
-    }
-    return response.json();
-  }
-
-  function activeMaxVideoHeight() {
-    const value = Number(state.maxVideoHeight);
-    return [480, 720, 1080].includes(value) ? value : 1080;
-  }
-
   function renderBilibiliAuth() {
-    const auth = state.bilibiliAuth || {};
-    const checked = Boolean(auth.checked);
-    const loggedIn = Boolean(auth.logged_in);
-    const error = String(auth.error || "");
-    const accountTitle = $("#bilibiliAccountTitle");
-    const accountDetail = $("#bilibiliAccountDetail");
-    const chip = $("#bilibiliConnectionChip");
-    const sourceStatus = $("#sourceStatusText");
-    const loginButton = $("#bilibiliLoginButton");
-
-    let chipText = "未检查登录状态";
-    let title = "本地 Cookie 登录";
-    let detail = "扫码后只在本机保存凭据，用于读取账号有权访问的 DASH 档位。";
-    let sourceText = "Bilibili 可选登录";
-    let chipState = "idle";
-
-    if (error) {
-      chipText = "状态暂时无法验证";
-      title = "无法验证登录状态";
-      detail = error;
-      sourceText = "Bilibili 状态待重试";
-      chipState = "error";
-    } else if (checked && loggedIn) {
-      const username = String(auth.username || "Bilibili 用户");
-      const vip = Number(auth.vip_status) > 0 ? " · 大会员状态已验证" : " · 已验证登录";
-      chipText = `已登录 · ${username}`;
-      title = username;
-      detail = `后续新建导入会按该账号可访问的音频和视频档位解析${vip}。`;
-      sourceText = `Bilibili · ${username}`;
-      chipState = "connected";
-    } else if (checked) {
-      chipText = "未登录";
-      title = "尚未登录 Bilibili";
-      detail = "可继续匿名导入；扫码后可读取该账号本来有权访问的 DASH 档位。";
-      sourceText = "Bilibili 未登录";
-      chipState = "idle";
-    }
-
-    if (accountTitle) accountTitle.textContent = title;
-    if (accountDetail) accountDetail.textContent = detail;
-    if (sourceStatus) sourceStatus.textContent = sourceText;
-    if (loginButton) loginButton.textContent = loggedIn ? "重新扫码" : "扫码登录";
-    if (chip) {
-      chip.classList.remove("is-idle", "is-error");
-      if (chipState === "idle") chip.classList.add("is-idle");
-      if (chipState === "error") chip.classList.add("is-error");
-      const label = $("span", chip);
-      if (label) label.textContent = chipText;
-    }
+    const auth = state.bilibiliAuth;
+    setText("#bilibiliAccountTitle", auth.logged_in ? auth.username || "已登录" : "哔哩哔哩");
+    setText("#bilibiliAccountDetail", auth.error ? "检查失败，请重试。" : auth.logged_in ? "已登录" : "登录后可下载账号支持的画质。");
+    setText("#bilibiliLoginButton", auth.logged_in ? "重新扫码" : "扫码登录");
   }
-
   async function refreshBilibiliLoginStatus({ quiet = false } = {}) {
     if (isGuestRoom()) return null;
     try {
       const payload = await requestApi("/api/bilibili/login/status");
       state.bilibiliAuth = {
-        checked: true,
+
         ...(payload?.login || {})
       };
-      state.bilibiliLoginPending = Boolean(payload?.pending);
+
       renderBilibiliAuth();
       if (!quiet) {
         showToast(
           state.bilibiliAuth.logged_in ? "Bilibili 已登录" : "Bilibili 尚未登录",
           state.bilibiliAuth.logged_in
-            ? "后续新建导入会使用该账号有权访问的档位。"
-            : "需要更高可用档位时，可点击“扫码登录”。",
+            ? "下载时会使用账号支持的画质。"
+            : "可扫码登录。",
           state.bilibiliAuth.logged_in ? "success" : "warning"
         );
       }
       return payload;
     } catch (error) {
       state.bilibiliAuth = {
-        checked: true,
+
         logged_in: false,
         error: error.message || "无法连接 Bilibili 登录状态接口"
       };
@@ -1694,7 +1273,7 @@
     bilibiliLoginActive = false;
     clearBilibiliLoginPollTimer();
     if (!shouldCancel) return;
-    state.bilibiliLoginPending = false;
+
     try {
       await requestApi("/api/bilibili/login/cancel", {
         method: "POST",
@@ -1732,29 +1311,29 @@
         );
         if (loginState === "success") {
           bilibiliLoginActive = false;
-          state.bilibiliLoginPending = false;
+
           state.bilibiliAuth = {
-            checked: true,
+
             ...(payload.login || {})
           };
           renderBilibiliAuth();
           showToast(
             "Bilibili 登录成功",
-            "后续新建导入会按该账号可访问的最高档位选择音频和视频。"
+            "下载时会使用账号支持的画质。"
           );
           window.setTimeout(() => closeDialog($("#bilibiliLoginDialog")), 900);
           return;
         }
         if (loginState === "expired") {
           bilibiliLoginActive = false;
-          state.bilibiliLoginPending = false;
+
           return;
         }
         scheduleBilibiliLoginPoll();
       } catch (error) {
         bilibiliLoginActive = false;
-        state.bilibiliLoginPending = false;
-        setBilibiliLoginPollStatus(error.message || "扫码状态查询失败", "error");
+
+        setBilibiliLoginPollStatus("扫码失败，请刷新二维码。", "error");
         showToast("扫码登录已停止", error.message, "warning");
       } finally {
         bilibiliLoginPollInFlight = false;
@@ -1766,8 +1345,8 @@
     if (isGuestRoom()) return;
     const loginButton = $("#bilibiliLoginButton");
     const refreshButton = $("#bilibiliLoginRefreshButton");
-    if (loginButton) loginButton.disabled = true;
-    if (refreshButton) refreshButton.disabled = true;
+    if (loginButton) loginButton.toggleAttribute("aria-busy", true);
+    if (refreshButton) refreshButton.toggleAttribute("aria-busy", true);
     try {
       await stopBilibiliLoginPolling({ cancel: true });
       const payload = await requestApi("/api/bilibili/login/start", {
@@ -1775,7 +1354,7 @@
         body: "{}"
       });
       bilibiliLoginActive = true;
-      state.bilibiliLoginPending = true;
+
       setBilibiliLoginQrImage();
       setBilibiliLoginPollStatus(
         String(payload?.message || "请使用 Bilibili App 扫描二维码。"),
@@ -1784,1118 +1363,12 @@
       openDialog($("#bilibiliLoginDialog"));
       scheduleBilibiliLoginPoll(550);
     } catch (error) {
-      setBilibiliLoginPollStatus(error.message || "无法生成登录二维码", "error");
+      setBilibiliLoginPollStatus("无法生成登录二维码", "error");
       showToast("无法生成 Bilibili 登录二维码", error.message, "warning");
     } finally {
-      if (loginButton) loginButton.disabled = false;
-      if (refreshButton) refreshButton.disabled = false;
+      if (loginButton) loginButton.toggleAttribute("aria-busy", false);
+      if (refreshButton) refreshButton.toggleAttribute("aria-busy", false);
     }
-  }
-
-  function applyQueueSnapshot(queue) {
-    if (!Array.isArray(queue)) return;
-    const currentQueueItemId = String(state.currentQueueItemId || "");
-    state.queue = queue.filter(
-      (item) => String(item?.id || "") !== currentQueueItemId
-    );
-  }
-
-  function applyPlayerSnapshot(player, { syncPosition = false } = {}) {
-    if (!player || typeof player !== "object") return false;
-    const syncedSong = player.songId ? getSong(player.songId) : null;
-    const songChanged = Boolean(
-      syncedSong && syncedSong.id !== state.currentSongId
-    );
-    if (syncedSong) {
-      state.currentSongId = syncedSong.id;
-      state.duration = Number(syncedSong.durationSeconds || state.duration || 1);
-    }
-    if (Object.prototype.hasOwnProperty.call(player, "queueItemId")) {
-      state.currentQueueItemId = String(player.queueItemId || "");
-    }
-    if (Object.prototype.hasOwnProperty.call(player, "singer")) {
-      state.currentSinger = String(player.singer || "本桌");
-    }
-    if (player.status) state.playing = player.status !== "paused";
-    if (player.mode) state.originalMode = player.mode === "original";
-    if (songChanged || syncPosition) {
-      const position = Number(player.positionSeconds);
-      if (Number.isFinite(position)) state.elapsed = Math.max(0, position);
-    }
-    return songChanged;
-  }
-
-  function applyRoomSnapshot(snapshot, { syncPlayer = false } = {}) {
-    if (!snapshot || typeof snapshot !== "object") return false;
-    if (snapshot.room?.id) state.roomId = String(snapshot.room.id);
-    const revision = Number(snapshot.revision ?? snapshot.room?.revision);
-    if (Number.isInteger(revision) && revision >= 0) {
-      state.roomRevision = revision;
-    }
-    const eventId = Number(snapshot.eventId);
-    if (Number.isInteger(eventId) && eventId >= 0) {
-      state.roomEventId = Math.max(state.roomEventId, eventId);
-    }
-    if (snapshot.session?.role) {
-      state.sessionRole = String(snapshot.session.role);
-      state.sessionExpiresAt = Number(snapshot.session.expiresAt || 0);
-    }
-    const playerChanged = syncPlayer
-      ? applyPlayerSnapshot(snapshot.player, { syncPosition: true })
-      : false;
-    applyQueueSnapshot(snapshot.queue);
-    return playerChanged;
-  }
-
-  function applyRoomCommand(payload, { syncPlayer = true } = {}) {
-    const snapshot = payload?.snapshot || payload;
-    return applyRoomSnapshot(snapshot, { syncPlayer });
-  }
-
-  function applyRoomConflict(error) {
-    const snapshot = error?.payload?.snapshot;
-    if (!snapshot) return false;
-    const playerChanged = applyRoomSnapshot(snapshot, { syncPlayer: true });
-    renderQueue();
-    updatePlayerUi();
-    if (playerChanged && !isGuestRoom()) {
-      loadPlayerMedia(currentSong());
-      loadStoredLyrics(currentSong());
-    }
-    showToast("歌单已更新", "另一台设备刚刚修改了房间状态，请确认后重试。", "warning");
-    return true;
-  }
-
-  function normalizeBootstrap(payload, { syncPlayer = false } = {}) {
-    if (!payload || !Array.isArray(payload.songs)) return;
-    state.storage = payload.storage && typeof payload.storage === "object"
-      ? payload.storage
-      : null;
-    const incomingById = new Map(payload.songs.map((song) => [song.id, song]));
-    state.songs = demoSongs.map((fallback) => normalizeSong({
-      ...fallback,
-      ...(incomingById.get(fallback.id) || {})
-    }));
-    for (const song of payload.songs) {
-      if (!state.songs.some((item) => item.id === song.id)) {
-        state.songs.push(normalizeSong(song));
-      }
-    }
-    if (Array.isArray(payload.tasks)) state.tasks = payload.tasks;
-    const playerChanged = applyRoomSnapshot(payload, { syncPlayer });
-    let legacyActiveQueueItemId = "";
-    const hasQueueItemIdentity = Object.prototype.hasOwnProperty.call(
-      payload.player || {},
-      "queueItemId"
-    );
-    if (
-      syncPlayer
-      && !hasQueueItemIdentity
-      && !state.currentQueueItemId
-      && payload.player?.songId
-      && Array.isArray(payload.queue)
-    ) {
-      const legacyActiveItem = payload.queue.find(
-        (item) => item.songId === payload.player.songId
-      );
-      if (legacyActiveItem) {
-        state.currentQueueItemId = legacyActiveItem.id;
-        state.currentSinger = legacyActiveItem.singer || "本桌";
-        legacyActiveQueueItemId = legacyActiveItem.id;
-      }
-    }
-    applyQueueSnapshot(payload.queue);
-    if (!payload.player?.songId && !songHasPlayableMedia(currentSong())) {
-      const playable = state.songs.find(
-        (song) => song.ready && songHasPlayableMedia(song)
-      );
-      if (playable) {
-        state.currentSongId = playable.id;
-        state.elapsed = 0;
-      }
-    }
-    const song = currentSong();
-    if (song) state.duration = Number(song.durationSeconds || state.duration);
-    return { playerChanged, legacyActiveQueueItemId };
-  }
-
-  let bootstrapRequest;
-
-  async function refreshBootstrap({ initial = false, syncPlayer } = {}) {
-    if (bootstrapRequest) return bootstrapRequest;
-    bootstrapRequest = (async () => {
-      const payload = await requestApi(roomApiPath("/snapshot"));
-      const hasLocalMedia = state.playing && Boolean(
-        activeAudioElement()?.getAttribute("src")
-          || $("#playerVideo")?.getAttribute("src")
-      );
-      const shouldSyncPlayer = syncPlayer ?? (
-        initial
-        || !hasLocalMedia
-        || Boolean(
-          payload.player?.songId
-            && payload.player.songId !== state.currentSongId
-        )
-      );
-      const {
-        playerChanged = false,
-        legacyActiveQueueItemId = ""
-      } = normalizeBootstrap(payload, {
-        syncPlayer: shouldSyncPlayer
-      }) || {};
-      state.apiAvailable = true;
-      renderAll();
-      if (initial && state.sessionRole === "host") {
-        loadStorageVolumes({ quiet: true }).catch(() => {});
-      }
-      connectRoomEvents();
-      if (playerChanged && !isGuestRoom()) {
-        loadPlayerMedia(currentSong());
-        loadStoredLyrics(currentSong());
-        if (state.playing) playPlayerMedia();
-      } else if (!$("#karaokePlayer")?.hidden) {
-        loadPlayerMedia(currentSong());
-      }
-      updatePlayerUi();
-      if (legacyActiveQueueItemId) {
-        consumeQueueItemOnLegacyServer(legacyActiveQueueItemId, null);
-      }
-      return payload;
-    })();
-    try {
-      return await bootstrapRequest;
-    } finally {
-      bootstrapRequest = null;
-    }
-  }
-
-  async function bootstrap() {
-    try {
-      await establishGuestRoomSession();
-      await refreshBootstrap({ initial: true });
-    } catch {
-      state.apiAvailable = false;
-      renderAll();
-      updatePlayerUi();
-    }
-  }
-
-  async function establishGuestRoomSession() {
-    if (!isGuestRoom()) return;
-    const url = new URL(window.location.href);
-    const joinToken = url.searchParams.get("join");
-    if (!joinToken) return;
-    const payload = await requestApi(roomApiPath("/join"), {
-      method: "POST",
-      body: JSON.stringify({
-        join_token: joinToken,
-        display_name: "手机用户"
-      })
-    });
-    if (payload?.snapshot) {
-      normalizeBootstrap(payload.snapshot, { syncPlayer: true });
-    }
-    // A QR token is short-lived credentials, not a bookmark.  Once it has
-    // exchanged for the HttpOnly room session cookie, remove it from history.
-    url.searchParams.delete("join");
-    window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
-  }
-
-  function scheduleRoomSnapshotRefresh() {
-    if (roomSnapshotRefreshTimer) return;
-    roomSnapshotRefreshTimer = window.setTimeout(() => {
-      roomSnapshotRefreshTimer = null;
-      refreshBootstrap({ syncPlayer: true }).catch(() => {});
-    }, 80);
-  }
-
-  function connectRoomEvents() {
-    if (!("WebSocket" in window)) return;
-    if (!state.apiAvailable || roomSocket?.readyState === WebSocket.OPEN
-      || roomSocket?.readyState === WebSocket.CONNECTING) return;
-    window.clearTimeout(roomSocketReconnectTimer);
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const endpoint = new URL(
-      roomApiPath(`/events?after=${encodeURIComponent(state.roomEventId || 0)}`),
-      window.location.origin
-    );
-    endpoint.protocol = protocol;
-    const socket = new WebSocket(endpoint.toString());
-    roomSocket = socket;
-    socket.addEventListener("message", (event) => {
-      try {
-        const payload = JSON.parse(event.data);
-        if (payload.type === "ready") {
-          state.roomEventId = Math.max(state.roomEventId, Number(payload.eventId) || 0);
-          state.roomRevision = Math.max(state.roomRevision, Number(payload.revision) || 0);
-          return;
-        }
-        if (payload.type === "event" && payload.event) {
-          state.roomEventId = Math.max(state.roomEventId, Number(payload.event.id) || 0);
-          state.roomRevision = Math.max(state.roomRevision, Number(payload.event.revision) || 0);
-          scheduleRoomSnapshotRefresh();
-        }
-      } catch {
-        // A malformed frame must not tear down the local player UI; the
-        // ordinary snapshot fallback will repair state on the next interval.
-      }
-    });
-    socket.addEventListener("close", () => {
-      if (roomSocket === socket) roomSocket = null;
-      if (!state.apiAvailable) return;
-      roomSocketReconnectTimer = window.setTimeout(connectRoomEvents, 1500);
-    });
-    socket.addEventListener("error", () => socket.close());
-  }
-
-  const mobileDrawerMedia = window.matchMedia("(max-width: 920px)");
-
-  function syncMobileDrawers() {
-    const menuOpen = $("#appShell")?.classList.contains("is-menu-open") ?? false;
-    const queueOpen = $("#queuePanel")?.classList.contains("is-open") ?? false;
-    const usesDrawer = mobileDrawerMedia.matches || isGuestRoom();
-    const hasOpenDrawer = usesDrawer && (menuOpen || queueOpen);
-    const backdrop = $("#mobileDrawerBackdrop");
-
-    document.body.classList.toggle("has-mobile-drawer", hasOpenDrawer);
-    backdrop?.classList.toggle("is-visible", hasOpenDrawer);
-    backdrop?.setAttribute("aria-hidden", String(!hasOpenDrawer));
-    if (backdrop) backdrop.tabIndex = hasOpenDrawer ? 0 : -1;
-
-    $("#mobileMenuButton")?.setAttribute("aria-expanded", String(menuOpen));
-    $("#mobileQueueButton")?.setAttribute("aria-expanded", String(queueOpen));
-    $("#guestQueueButton")?.setAttribute("aria-expanded", String(queueOpen));
-    $("#sideNav")?.setAttribute(
-      "aria-hidden",
-      String((mobileDrawerMedia.matches || isGuestRoom()) && !menuOpen)
-    );
-    $("#queuePanel")?.setAttribute(
-      "aria-hidden",
-      String((mobileDrawerMedia.matches || isGuestRoom()) && !queueOpen)
-    );
-  }
-
-  function setMobileMenu(open) {
-    if (open) $("#queuePanel")?.classList.remove("is-open");
-    $("#appShell")?.classList.toggle("is-menu-open", open);
-    syncMobileDrawers();
-  }
-
-  function setMobileQueue(open) {
-    if (open) $("#appShell")?.classList.remove("is-menu-open");
-    $("#queuePanel")?.classList.toggle("is-open", open);
-    syncMobileDrawers();
-  }
-
-  function closeMobileDrawers() {
-    $("#appShell")?.classList.remove("is-menu-open");
-    $("#queuePanel")?.classList.remove("is-open");
-    syncMobileDrawers();
-  }
-
-  function navigate(viewName, { focusSearch = false, fromBack = false } = {}) {
-    if (isGuestRoom() && viewName !== "search") viewName = "search";
-    const target = $(`[data-view="${viewName}"]`);
-    if (!target) return;
-    const previousView = state.activeView;
-    if (!isGuestRoom() && previousView !== viewName && !fromBack) {
-      if (viewName === "home") {
-        state.viewHistory = [];
-      } else if (previousView) {
-        if (state.viewHistory[state.viewHistory.length - 1] !== previousView) {
-          state.viewHistory.push(previousView);
-        }
-        if (state.viewHistory.length > 20) state.viewHistory.shift();
-      }
-    }
-    state.activeView = viewName;
-    $$(".view").forEach((view) => view.classList.toggle("is-active", view === target));
-    $$("[data-view-target]").forEach((button) => {
-      const active = button.dataset.viewTarget === viewName;
-      button.classList.toggle("is-active", active);
-      if (button.classList.contains("nav-item")) {
-        button.toggleAttribute("aria-current", active);
-      }
-    });
-    $$(".mobile-bottom-nav [data-view-target]").forEach((button) => {
-      button.classList.toggle("is-active", button.dataset.viewTarget === viewName);
-    });
-    $(".main-content")?.scrollTo({ top: 0, behavior: "smooth" });
-    setMobileMenu(false);
-    if (focusSearch) {
-      window.setTimeout(() => $("#pageSearchInput")?.focus(), 220);
-    }
-  }
-
-  function openDialog(dialog) {
-    if (!dialog) return;
-    if (tvRemoteNavigationEnabled && document.activeElement instanceof HTMLElement) {
-      dialogReturnFocus.set(dialog, document.activeElement);
-    }
-    if (typeof dialog.showModal === "function") {
-      dialog.showModal();
-    } else {
-      dialog.setAttribute("open", "");
-      $("#dialogBackdrop").hidden = false;
-    }
-    if (tvRemoteNavigationEnabled) {
-      window.setTimeout(() => {
-        const preferred = $("[autofocus]", dialog) || tvFocusables(dialog)[0];
-        if (preferred) focusWithRemote(preferred);
-      }, 0);
-    }
-  }
-
-  function closeDialog(dialog) {
-    if (!dialog) return;
-    const cancelBilibiliLogin = (
-      dialog.id === "bilibiliLoginDialog" && bilibiliLoginActive
-    );
-    if (typeof dialog.close === "function") dialog.close();
-    else dialog.removeAttribute("open");
-    $("#dialogBackdrop").hidden = true;
-    if (tvRemoteNavigationEnabled) {
-      const returnTarget = dialogReturnFocus.get(dialog);
-      dialogReturnFocus.delete(dialog);
-      if (isRenderedFocusable(returnTarget)) {
-        window.setTimeout(() => focusWithRemote(returnTarget), 0);
-      }
-    }
-    if (cancelBilibiliLogin) {
-      stopBilibiliLoginPolling({ cancel: true }).catch(() => {});
-    }
-  }
-
-  function navigateBackInsideApp() {
-    if (isGuestRoom()) return false;
-    while (state.viewHistory.length) {
-      const previousView = state.viewHistory.pop();
-      if (previousView && previousView !== state.activeView && $(`[data-view="${previousView}"]`)) {
-        navigate(previousView, { fromBack: true });
-        return true;
-      }
-    }
-    if (state.activeView !== "home") {
-      navigate("home", { fromBack: true });
-      return true;
-    }
-    return false;
-  }
-
-  function handleAndroidBack() {
-    const openDialogs = $$('dialog[open]');
-    if (openDialogs.length) {
-      closeDialog(openDialogs[openDialogs.length - 1]);
-      return true;
-    }
-    const appShell = $("#appShell");
-    const queuePanel = $("#queuePanel");
-    if (appShell?.classList.contains("is-menu-open") || queuePanel?.classList.contains("is-open")) {
-      closeMobileDrawers();
-      return true;
-    }
-    const player = $("#karaokePlayer");
-    if (player && !player.hidden) {
-      closePlayer();
-      return true;
-    }
-    return navigateBackInsideApp();
-  }
-
-  window.EasyKtvAndroidBack = Object.freeze({ handle: handleAndroidBack });
-
-  function currentJoinUrl() {
-    return String(state.joinUrl || "").trim();
-  }
-
-  function isLoopbackUrl(value) {
-    if (!value) return true;
-    try {
-      return /^(localhost|127(?:\.\d{1,3}){3}|::1)$/i.test(new URL(value).hostname);
-    } catch {
-      return true;
-    }
-  }
-
-  function displayJoinUrl(value) {
-    try {
-      const url = new URL(value);
-      return `${url.host}${url.pathname}`;
-    } catch {
-      return "未检测到局域网地址";
-    }
-  }
-
-  function renderJoinDialog({ refreshQr = false, loading = false } = {}) {
-    const value = currentJoinUrl();
-    const available = Boolean(value) && !isLoopbackUrl(value);
-    const label = $(".join-url strong");
-    if (label) {
-      label.textContent = loading ? "正在检测机顶盒局域网地址…" : displayJoinUrl(value);
-    }
-    const image = $(".join-qr-image");
-    const shell = $(".join-qr-shell");
-    shell?.classList.toggle("is-unavailable", !available);
-    if (image) {
-      image.hidden = !available;
-      if (available && refreshQr) image.src = `/api/join-qr.svg?t=${Date.now()}`;
-      if (!available) image.removeAttribute("src");
-    }
-    const copyButton = $("#copyJoinUrl");
-    if (copyButton) copyButton.disabled = !available;
-    const hint = $(".join-hint");
-    if (hint) {
-      hint.innerHTML = available
-        ? "<i></i>手机和机顶盒连接同一 Wi-Fi 后扫码点歌；二维码包含短期加入凭据"
-        : `<i></i>${loading ? "正在读取当前网络…" : "未连接可用的 Wi-Fi 或有线局域网，暂时无法扫码点歌"}`;
-    }
-  }
-
-  async function updateJoinDialog() {
-    state.joinUrl = "";
-    renderJoinDialog({ loading: true });
-    if (!state.apiAvailable) {
-      renderJoinDialog();
-      return;
-    }
-    try {
-      const payload = await requestApi("/api/room");
-      state.joinUrl = String(payload.joinUrl || "").trim();
-      renderJoinDialog({ refreshQr: true });
-    } catch {
-      state.joinUrl = "";
-      renderJoinDialog();
-    }
-  }
-
-  function openSongDialog(songOrId) {
-    const song = typeof songOrId === "string" ? getSong(songOrId) : songOrId;
-    if (!song) return;
-    const guest = isGuestRoom();
-    state.selectedSong = song;
-    $("#songDialogTitle").textContent = song.title;
-    $("#songDialogArtist").textContent = `${song.artist} · ${song.duration}`;
-    const cover = $("#songDialogCover");
-    cover.style.setProperty("--cover-a", song.colors[0]);
-    cover.style.setProperty("--cover-b", song.colors[1]);
-    $("#songDialogQuality").innerHTML = guest
-      ? song.ready
-        ? `<span><i></i> 包厢可直接演唱</span><span>加入后将在大屏歌单显示</span>`
-        : `<span style="color:#e7bf75"><i></i> 加入后自动准备</span><span>准备完成后进入包厢歌单</span>`
-      : song.ready
-        ? `<span><i></i> 伴奏已就绪</span><span>${encode(song.quality)}</span><span>本地可播放</span>`
-        : song.demo
-          ? `<span style="color:#e7bf75"><i></i> 推荐曲目样例</span><span>需要从 B站读取真实片源</span>`
-          : `<span style="color:#e7bf75"><i></i> 需要后台生成伴奏</span><span>预计 2–4 分钟</span>`;
-    const startButton = $("#startSongButton");
-    if (startButton) {
-      startButton.hidden = guest;
-      startButton.disabled = !song.ready;
-      startButton.textContent = song.ready ? "打开演唱屏" : "等待音轨就绪";
-    }
-    const lyricsButton = $("#openLyricsButton");
-    if (lyricsButton) lyricsButton.hidden = guest;
-    $("#confirmAddSongButton").textContent = guest
-      ? (song.ready ? "＋ 加入已点" : "＋ 加入已点并准备")
-      : song.ready
-        ? "＋ 加入已点"
-        : song.demo
-          ? (song.bvid ? "读取 B站片源" : "去 B站搜索")
-          : "＋ 处理并加入已点";
-    openDialog($("#songDialog"));
-    window.setTimeout(() => $("#singerNameInput")?.select(), 120);
-  }
-
-  async function addGuestRemoteSong(song) {
-    if (!state.apiAvailable) {
-      showToast("尚未连接包厢服务", "请确认手机与点歌机连接同一 Wi‑Fi 后重试。", "warning");
-      return;
-    }
-    const button = $("#confirmAddSongButton");
-    const label = button?.textContent || "＋ 加入已点并准备";
-    const singer = ($("#singerNameInput")?.value || "本桌").trim().slice(0, 12);
-    if (button) {
-      button.disabled = true;
-      button.textContent = "正在加入…";
-    }
-    try {
-      const imported = await requestApi("/api/imports", {
-        method: "POST",
-        body: JSON.stringify({
-          source: song.bvid,
-          page: Number(song.page || 1),
-          title: song.cleanTitle || song.title,
-          artist: song.artist || song.sourceOwner || "",
-          withVideo: true,
-          prepareStems: true,
-          hasEmbeddedLyrics: false,
-          maxVideoHeight: activeMaxVideoHeight()
-        })
-      });
-      const importedSong = imported.song ? normalizeSong(imported.song) : null;
-      if (!importedSong?.id) throw new Error("包厢未返回可点唱的歌曲");
-      const existingIndex = state.songs.findIndex((item) => item.id === importedSong.id);
-      if (existingIndex >= 0) state.songs[existingIndex] = importedSong;
-      else state.songs.push(importedSong);
-
-      const queued = await requestApi(roomApiPath("/queue"), {
-        method: "POST",
-        body: JSON.stringify({
-          songId: importedSong.id,
-          singer,
-          ...roomCommandFields()
-        })
-      });
-      applyRoomCommand(queued, { syncPlayer: false });
-      renderQueue();
-      closeDialog($("#songDialog"));
-      // ImportManager has already placed the download/separation work in its
-      // background queue.  Do not make the phone stay on a waiting result.
-      resetGuestSearchAfterQueue();
-      showToast(
-        "已加入已点歌曲",
-        importedSong.ready ? `${singer} · ${importedSong.title}` : `${singer} · 正在准备 ${importedSong.title}`
-      );
-      refreshBootstrap().catch(() => {});
-    } catch (error) {
-      showToast("加入歌曲失败", error.message, "warning");
-      if (button) {
-        button.disabled = false;
-        button.textContent = label;
-      }
-    }
-  }
-
-  async function addSelectedSong() {
-    const song = state.selectedSong;
-    if (!song) return;
-    if (isGuestRoom() && (song.remote || (song.demo && song.bvid))) {
-      await addGuestRemoteSong(song);
-      return;
-    }
-    if (song.demo && !song.ready) {
-      closeDialog($("#songDialog"));
-      if (song.bvid) {
-        openImportDialog(song.bvid, {
-          ...song,
-          cleanTitle: song.title,
-          remote: true
-        });
-      } else {
-        navigate("search", { focusSearch: true });
-        $("#pageSearchInput").value = `${song.title} ${song.artist}`.trim();
-        renderSearchResults();
-        scheduleBilibiliSearch({ immediate: true });
-      }
-      return;
-    }
-    const singer = ($("#singerNameInput").value || "本桌").trim().slice(0, 12);
-    const optimisticItem = {
-      id: `queue-${Date.now()}`,
-      songId: song.id,
-      singer
-    };
-    state.queue.push(optimisticItem);
-    renderQueue();
-    closeDialog($("#songDialog"));
-    showToast("已加入今晚歌单", `${singer} · ${song.title}`);
-
-    if (!song.ready) {
-      const task = {
-        id: `task-${Date.now()}`,
-        songId: song.id,
-        stage: "等待处理",
-        progress: 0,
-        status: "waiting",
-        eta: "队列末尾"
-      };
-      state.tasks.unshift(task);
-      renderTasks();
-    }
-
-    if (state.apiAvailable) {
-      try {
-        const payload = await requestApi(roomApiPath("/queue"), {
-          method: "POST",
-          body: JSON.stringify({
-            songId: song.id,
-            singer,
-            ...roomCommandFields()
-          })
-        });
-        applyRoomCommand(payload, { syncPlayer: false });
-        if (payload.item) {
-          const index = state.queue.findIndex((item) => item.id === optimisticItem.id);
-          if (index >= 0) state.queue[index] = payload.item;
-        }
-        renderQueue();
-      } catch (error) {
-        applyRoomConflict(error);
-        showToast("本地服务未保存本次点歌", error.message, "warning");
-      }
-    }
-  }
-
-  async function removeQueueItem(queueId) {
-    const candidate = state.queue.find((item) => item.id === queueId);
-    if (isGuestRoom() && !candidate?.isOwn) return;
-    const index = state.queue.findIndex((item) => item.id === queueId);
-    if (index < 0) return;
-    const [removed] = state.queue.splice(index, 1);
-    renderQueue();
-    showToast("已从歌单移除", queueSong(removed).title);
-    if (state.apiAvailable) {
-      try {
-        const payload = await requestApi(
-          `${roomApiPath(`/queue/${encodeURIComponent(queueId)}`)}?${roomCommandQuery()}`,
-          { method: "DELETE" }
-        );
-        applyRoomCommand(payload, { syncPlayer: false });
-        renderQueue();
-      } catch (error) {
-        if (!applyRoomConflict(error)) {
-          state.queue.splice(index, 0, removed);
-          renderQueue();
-        }
-        showToast("移除失败", error.message, "warning");
-      }
-    }
-  }
-
-  async function moveQueueItem(queueId) {
-    if (isGuestRoom()) return;
-    const index = state.queue.findIndex((item) => item.id === queueId);
-    if (index <= 0) {
-      showToast("已经是下一首", "无需再次优先");
-      return;
-    }
-    const [item] = state.queue.splice(index, 1);
-    state.queue.unshift(item);
-    renderQueue();
-    showToast("已优先", `${queueSong(item).title} 将在下一首播放`);
-    if (state.apiAvailable) {
-      requestApi(roomApiPath(`/queue/${encodeURIComponent(queueId)}`), {
-        method: "PATCH",
-        body: JSON.stringify({ action: "priority", ...roomCommandFields() })
-      }).then((payload) => {
-        applyRoomCommand(payload, { syncPlayer: false });
-        renderQueue();
-      }).catch((error) => {
-        applyRoomConflict(error);
-      });
-    }
-  }
-
-  function clearQueue() {
-    if (isGuestRoom()) return;
-    if (!state.queue.length) return;
-    state.queue = [];
-    renderQueue();
-    showToast("今晚歌单已清空", "正在播放的歌曲不会中断");
-    if (state.apiAvailable) {
-      requestApi(`${roomApiPath("/queue")}?${roomCommandQuery()}`, {
-        method: "DELETE"
-      }).then((payload) => {
-        applyRoomCommand(payload, { syncPlayer: false });
-        renderQueue();
-      }).catch((error) => {
-        applyRoomConflict(error);
-      });
-    }
-  }
-
-  function showToast(title, message, type = "success") {
-    const toast = document.createElement("div");
-    toast.className = "toast";
-    toast.innerHTML = `
-      <span class="toast-icon">${type === "warning" ? "!" : "✓"}</span>
-      <span><strong>${encode(title)}</strong><small>${encode(message)}</small></span>`;
-    if (type === "warning") {
-      $(".toast-icon", toast).style.cssText = "color:#ffc56e;background:rgba(255,197,110,.1)";
-    }
-    $("#toastRegion").append(toast);
-    window.setTimeout(() => {
-      toast.classList.add("is-leaving");
-      window.setTimeout(() => toast.remove(), 240);
-    }, 2800);
-  }
-
-  function formatTime(totalSeconds) {
-    const safe = Math.max(0, Math.floor(totalSeconds));
-    const minutes = Math.floor(safe / 60);
-    const seconds = safe % 60;
-    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
-  }
-
-  function lyricTimingLabel(lyrics) {
-    if (lyrics?.wordTiming === "source" || lyrics?.syncType === "word") {
-      return "真实逐字时间戳";
-    }
-    return lyrics?.syncType === "plain" ? "纯文本" : "逐行同步";
-  }
-
-  function updateCurrentSongUi() {
-    const song = currentSong();
-    if (!song) return;
-    const artist = song.artist || song.sourceOwner || "未知歌手";
-    const singer = state.currentSinger || "本桌";
-    const durationText = song.duration || formatTime(song.durationSeconds || state.duration);
-    const mode = state.originalMode ? "原唱模式" : "伴奏模式";
-    const textValues = {
-      "#heroNowTitle": song.title,
-      "#heroNowArtist": `${artist} · ${mode}`,
-      "#heroDuration": durationText,
-      "#nowSinger": singer,
-      "#nowTitle": song.title,
-      "#nowArtist": artist,
-      "#queueDuration": durationText,
-      "#playerSingerLabel": `正在演唱 · ${singer}`,
-      "#playerSongLabel": `${song.title} — ${artist}`,
-      "#playerDuration": durationText
-    };
-    Object.entries(textValues).forEach(([selector, value]) => {
-      const element = $(selector);
-      if (element) element.textContent = value;
-    });
-    const nextEntry = nextPlayableQueueEntry();
-    const nextLabel = $(".player-next-meta strong");
-    if (nextLabel) {
-      nextLabel.textContent = nextEntry
-        ? `${nextEntry.song.title} · ${nextEntry.item.singer}`
-        : "歌单中暂无下一首";
-    }
-  }
-
-  function findTimedLineIndex(lines, time) {
-    let low = 0;
-    let high = lines.length - 1;
-    let result = -1;
-    while (low <= high) {
-      const middle = Math.floor((low + high) / 2);
-      if (Number(lines[middle].time) <= time + 0.04) {
-        result = middle;
-        low = middle + 1;
-      } else {
-        high = middle - 1;
-      }
-    }
-    return result;
-  }
-
-  function translationAtTime(lines, time) {
-    if (!Array.isArray(lines) || !lines.length) return "";
-    const index = findTimedLineIndex(lines, time);
-    if (index < 0 || Math.abs(Number(lines[index].time) - time) > 8) return "";
-    return lines[index].text || "";
-  }
-
-  function wordProgressForLine(wordLines, line, time) {
-    if (!Array.isArray(wordLines)) return null;
-    const lineTime = Number(line?.time);
-    const wordLine = wordLines.find(
-      (item) => Math.abs(Number(item.time) - lineTime) < 0.02
-    ) || wordLines.find(
-      (item) => Math.abs(Number(item.time) - lineTime) < 0.8
-    );
-    if (!wordLine || !Array.isArray(wordLine.words) || !wordLine.words.length) {
-      return null;
-    }
-    const totalCharacters = Math.max(1, [...String(wordLine.text || line.text)].length);
-    let completedCharacters = 0;
-    for (const word of wordLine.words) {
-      const characters = [...String(word.text || "")].length;
-      const start = Number(word.time);
-      const end = Math.max(start, Number(word.end));
-      if (time >= end) {
-        completedCharacters += characters;
-        continue;
-      }
-      break;
-    }
-    return Math.max(0, Math.min(100, completedCharacters / totalCharacters * 100));
-  }
-
-  function exactWordProgress(lyrics, line, time) {
-    return wordProgressForLine(lyrics?.wordLines, line, time);
-  }
-
-  function setLyricSlot(element, line, { active = false, progress = 0 } = {}) {
-    if (!element) return;
-    const text = line?.text || "";
-    element.dataset.text = text;
-    const span = $("span", element);
-    if (span) span.textContent = text;
-    element.classList.toggle("is-active", active && Boolean(text));
-    element.style.setProperty("--lyric-progress", `${active ? progress : 0}%`);
-  }
-
-  function updateLyricsUi() {
-    const stage = $("#lyricsStage");
-    const button = $("#playerLyricsButton");
-    if (!stage) return;
-    stage.classList.toggle("is-hidden", !state.lyricsVisible);
-    button?.setAttribute("aria-pressed", String(state.lyricsVisible));
-    const lines = state.lyrics?.lines;
-    if (!state.lyricsVisible || !Array.isArray(lines) || !lines.length) {
-      stage.classList.toggle("has-no-lyrics", state.lyricsVisible);
-      delete stage.dataset.syncMode;
-      setLyricSlot($("#lyricCurrent"), null);
-      setLyricSlot($("#lyricNext"), null);
-      if (state.lyricsVisible) {
-        const song = currentSong();
-        $("#lyricsUnavailable strong").textContent = song?.hasEmbeddedLyrics
-          ? "视频画面已标记为自带歌词"
-          : "当前没有外部歌词";
-        $("#lyricsUnavailable small").textContent = song?.hasEmbeddedLyrics
-          ? "若画面歌词不合适，仍可点击“选择歌词”加载外部歌词。"
-          : "点击“选择歌词”，从真实歌词源中搜索并确认。";
-      }
-      return;
-    }
-    stage.classList.remove("has-no-lyrics");
-    const lyricElapsed = Math.max(0, state.elapsed + state.lyricOffsetSeconds);
-    const foundIndex = findTimedLineIndex(lines, lyricElapsed);
-    state.lyricLineIndex = foundIndex;
-    if (foundIndex < 0) {
-      setLyricSlot($("#lyricCurrent"), null);
-      setLyricSlot($("#lyricNext"), null);
-      stage.dataset.syncMode = "waiting";
-      return;
-    }
-    const current = lines[foundIndex] || { text: "", time: 0 };
-    const activeOnLeft = foundIndex % 2 === 0;
-    // Keep the two visual slots rolling independently: A + B, then C + B,
-    // then C + D. When the currently sung side finishes, only that side is
-    // replaced with the following lyric; the other side stays on screen.
-    const leftLine = activeOnLeft
-      ? lines[foundIndex] || null
-      : lines[foundIndex + 1] || null;
-    const rightLine = activeOnLeft
-      ? lines[foundIndex + 1] || null
-      : lines[foundIndex] || null;
-    const sourceWordProgress = exactWordProgress(
-      state.lyrics,
-      current,
-      lyricElapsed
-    );
-    const progress = sourceWordProgress ?? 100;
-    setLyricSlot($("#lyricCurrent"), leftLine, {
-      active: activeOnLeft,
-      progress: activeOnLeft ? progress : 0
-    });
-    setLyricSlot($("#lyricNext"), rightLine, {
-      active: !activeOnLeft,
-      progress: activeOnLeft ? 0 : progress
-    });
-    stage.dataset.syncMode = sourceWordProgress !== null ? "word" : "line";
-  }
-
-  function updatePlayerUi() {
-    const safeDuration = Math.max(1, Number(state.duration) || 1);
-    const progress = Math.max(0, Math.min(100, (state.elapsed / safeDuration) * 100));
-    ["#heroProgress", "#queueProgress", "#playerProgress"].forEach((selector) => {
-      const element = $(selector);
-      if (element) element.style.width = `${progress}%`;
-    });
-    ["#heroElapsed", "#queueElapsed", "#playerElapsed"].forEach((selector) => {
-      const element = $(selector);
-      if (element) element.textContent = formatTime(state.elapsed);
-    });
-    const symbol = state.playing ? "Ⅱ" : "▶";
-    ["#queuePlayButton", "#playerPlayButton"].forEach((selector) => {
-      const button = $(selector);
-      if (button) {
-        button.textContent = symbol;
-        button.setAttribute("aria-label", state.playing ? "暂停" : "播放");
-      }
-    });
-    ["#originalModeButton", "#playerOriginalButton"].forEach((selector) => {
-      const button = $(selector);
-      if (!button) return;
-      button.setAttribute("aria-pressed", String(state.originalMode));
-      button.style.color = state.originalMode ? "#c2d3ff" : "";
-    });
-    updateCurrentSongUi();
-    updateLyricsUi();
-  }
-
-  function activeAudioElement() {
-    const song = currentSong();
-    if (!song) return null;
-    if (state.originalMode || !song.media?.accompaniment) {
-      return song.media?.original ? $("#playerOriginalAudio") : null;
-    }
-    return $("#playerAccompanimentAudio");
-  }
-
-  function isVideoClockActive() {
-    const video = $("#playerVideo");
-    return Boolean(
-      video?.getAttribute("src")
-      && !video.error
-      && !video.paused
-      && !video.ended
-      && Number.isFinite(video.currentTime)
-    );
-  }
-
-  function pausePlayerMedia() {
-    $("#playerVideo")?.pause();
-    $("#playerOriginalAudio")?.pause();
-    $("#playerAccompanimentAudio")?.pause();
-  }
-
-  function playPlayerMedia() {
-    const audio = activeAudioElement();
-    const video = $("#playerVideo");
-    if (audio?.src) {
-      if (Number.isFinite(audio.duration) && state.elapsed > audio.duration) {
-        state.elapsed = 0;
-      }
-      if (Math.abs((audio.currentTime || 0) - state.elapsed) > 0.35) {
-        audio.currentTime = state.elapsed;
-      }
-      audio.play().catch(() => {
-        state.playing = false;
-        updatePlayerUi();
-      });
-    }
-    if (video?.src) {
-      if (Math.abs((video.currentTime || 0) - state.elapsed) > 0.45) {
-        video.currentTime = state.elapsed;
-      }
-      video.play().catch(() => {});
-    }
-  }
-
-  function setMediaSource(element, source) {
-    if (!element) return;
-    const next = source || "";
-    if ((element.getAttribute("src") || "") === next) return;
-    element.pause();
-    if (next) element.setAttribute("src", next);
-    else element.removeAttribute("src");
-    element.load();
-  }
-
-  function loadPlayerMedia(song) {
-    if (!song) return;
-    const signature = `${song.id}:${JSON.stringify(song.media || {})}`;
-    if (state.loadedMediaSignature === signature) {
-      state.duration = Number(song.durationSeconds || state.duration || 1);
-      updatePlayerUi();
-      return;
-    }
-    state.loadedMediaSignature = signature;
-    pausePlayerMedia();
-    setMediaSource($("#playerOriginalAudio"), song.media?.original);
-    setMediaSource($("#playerAccompanimentAudio"), song.media?.accompaniment);
-    setMediaSource($("#playerVideo"), song.media?.video);
-    const video = $("#playerVideo");
-    if (video) {
-      video.poster = song.coverUrl || "";
-      video.muted = true;
-    }
-    $("#karaokePlayer")?.classList.toggle("has-video", Boolean(song.media?.video));
-    state.duration = Number(song.durationSeconds || state.duration || 1);
-    state.elapsed = Math.max(0, Math.min(state.elapsed, state.duration));
-    if (!song.media?.accompaniment && song.media?.original) state.originalMode = true;
-    updatePlayerUi();
-  }
-
-  function togglePlayback() {
-    if (isGuestRoom()) return;
-    const claimedQueueItem = !state.playing && !state.currentQueueItemId
-      ? claimCurrentQueueEntry()
-      : null;
-    state.playing = !state.playing;
-    if (state.playing) playPlayerMedia();
-    else pausePlayerMedia();
-    updatePlayerUi();
-    const song = currentSong();
-    showToast(
-      state.playing ? "继续播放" : "已暂停",
-      `${song?.title || "当前歌曲"} · ${song?.artist || song?.sourceOwner || "本桌"}`
-    );
-    const queueItemId = state.currentQueueItemId;
-    sendPlayerControl(state.playing ? "play" : "pause", {
-      songId: song?.id,
-      queueItemId,
-      singer: state.currentSinger,
-      positionSeconds: state.elapsed
-    }).then((payload) => {
-      if (claimedQueueItem) {
-        consumeQueueItemOnLegacyServer(queueItemId, payload);
-      }
-    });
-  }
-
-  function toggleOriginalMode() {
-    if (isGuestRoom()) return;
-    const song = currentSong();
-    if (!song) return;
-    const targetOriginal = !state.originalMode;
-    const targetSource = targetOriginal
-      ? song.media?.original
-      : song.media?.accompaniment;
-    if (!targetSource) {
-      showToast(
-        targetOriginal ? "原唱轨尚未就绪" : "伴奏轨尚未就绪",
-        "请等待后台完成音轨生成后再切换。",
-        "warning"
-      );
-      return;
-    }
-    const previous = activeAudioElement();
-    const position = Number(previous?.currentTime || state.elapsed || 0);
-    previous?.pause();
-    state.originalMode = targetOriginal;
-    state.elapsed = position;
-    const next = activeAudioElement();
-    if (next) next.currentTime = position;
-    if (state.playing) playPlayerMedia();
-    updatePlayerUi();
-    const mode = state.originalMode ? "原唱模式" : "伴奏模式";
-    showToast(`已切换到${mode}`, "两条本地音轨已在当前时间点对齐");
-    sendPlayerControl("mode", { mode: state.originalMode ? "original" : "accompaniment" });
-  }
-
-  async function sendPlayerControl(action, extra = {}) {
-    if (!state.apiAvailable) return null;
-    const requestId = ++playerControlRequestId;
-    try {
-      const payload = await requestApi(roomApiPath("/player/commands"), {
-        method: "POST",
-        body: JSON.stringify({ action, ...extra, ...roomCommandFields() })
-      });
-      if (requestId < lastAppliedPlayerControl) return payload;
-      lastAppliedPlayerControl = requestId;
-      const playerChanged = applyRoomCommand(payload, {
-        syncPlayer: action === "next" || action === "play"
-      });
-      renderQueue();
-      if (playerChanged && !isGuestRoom()) {
-        loadPlayerMedia(currentSong());
-        loadStoredLyrics(currentSong());
-        if (state.playing) playPlayerMedia();
-      }
-      updatePlayerUi();
-      return payload;
-    } catch (error) {
-      applyRoomConflict(error);
-      if (requestId >= lastAppliedPlayerControl) {
-        refreshBootstrap({ syncPlayer: true }).catch(() => {});
-      }
-      return null;
-    }
-  }
-
-  function consumeQueueItemOnLegacyServer(queueItemId, playerPayload) {
-    // 0.5 player commands atomically move the selected entry from pending to
-    // singing in SQLite.  This compatibility hook intentionally no longer
-    // sends a second DELETE request, which used to race with another display.
-    void queueItemId;
-    void playerPayload;
   }
 
   async function deleteLibrarySong(songId) {
@@ -2905,7 +1378,9 @@
       showToast("无法删除歌曲", "曲库服务暂未连接，请恢复连接后重试。", "warning");
       return;
     }
-    const confirmed = window.confirm(
+    if (songId === state.currentSongId) return showToast("正在唱的歌曲不能删除，请先切歌。");
+    if (state.tasks.some(task => task.songId === songId && activeTask(task))) return showToast("歌曲还在准备，请先取消任务。");
+    const confirmed = await confirmAction(
       `确定删除《${song.title}》吗？\n这会清理本地视频、音轨、歌词和相关处理记录，且不能恢复。`
     );
     if (!confirmed) return;
@@ -2914,7 +1389,7 @@
       (button) => button.dataset.deleteSong === songId
     );
     buttons.forEach((button) => {
-      button.disabled = true;
+      button.toggleAttribute("aria-busy", true);
       button.textContent = "删除中";
     });
     try {
@@ -2922,7 +1397,7 @@
         `/api/songs/${encodeURIComponent(songId)}`,
         { method: "DELETE" }
       );
-      state.songs = state.songs.filter((item) => item.id !== songId);
+      indexSongs(state.songs.filter(item => item.id !== songId));
       state.queue = state.queue.filter((item) => item.songId !== songId);
       state.tasks = state.tasks.filter((item) => item.songId !== songId);
       if (state.selectedSong?.id === songId) {
@@ -2941,7 +1416,7 @@
       refreshBootstrap().catch(() => {});
     } catch (error) {
       buttons.forEach((button) => {
-        button.disabled = false;
+        button.toggleAttribute("aria-busy", false);
         button.textContent = "删除";
       });
       showToast("删除歌曲失败", error.message, "warning");
@@ -2957,213 +1432,35 @@
       `[data-job-action="${action}"][data-job-id="${CSS.escape(jobId)}"]`
     );
     if (button) {
-      button.disabled = true;
+      button.toggleAttribute("aria-busy", true);
       button.textContent = action === "retry" ? "重试中" : "取消中";
     }
     try {
-      const payload = await requestApi(
+      await requestApi(
         `/api/jobs/${encodeURIComponent(jobId)}/${action}`,
         { method: "POST", body: JSON.stringify({}) }
       );
       await refreshBootstrap();
-      const job = payload.job || {};
-      showToast(
-        action === "retry" ? "任务已重新排队" : "已请求取消任务",
-        action === "retry"
-          ? `第 ${Number(job.attempt || 1)} 次构建将从保留的 staging 检查点继续。`
-          : (job.status === "cancelled"
-            ? "任务已取消；已保留可续下载文件。"
-            : "将在当前下载或分块边界安全停止。")
-      );
+      if (button?.isConnected) {
+        button.toggleAttribute("aria-busy", false);
+        button.textContent = action === "retry" ? "重试" : "取消";
+      }
+      showToast(action === "retry" ? "正在重试" : "正在取消");
     } catch (error) {
       if (button) {
-        button.disabled = false;
+        button.toggleAttribute("aria-busy", false);
         button.textContent = action === "retry" ? "重试" : "取消";
       }
       showToast("任务操作失败", error.message, "warning");
     }
   }
 
-  async function loadStoredLyrics(song, { preserveVisibility = false } = {}) {
-    state.lyricsSongId = song?.id || "";
-    state.lyrics = null;
-    state.lyricLineIndex = -1;
-    state.lyricOffsetSeconds = lyricOffsetForSong(song?.id);
-    updateLyricOffsetUi();
-    if (!preserveVisibility) state.lyricsVisible = false;
-    updateLyricsUi();
-    if (!song || !state.apiAvailable) return;
-    try {
-      const payload = await requestApi(
-        `/api/songs/${encodeURIComponent(song.id)}/lyrics`
-      );
-      if (state.lyricsSongId !== song.id) return;
-      state.lyrics = payload.lyrics || null;
-      if (!preserveVisibility) {
-        state.lyricsVisible = Boolean(state.lyrics) && !song.hasEmbeddedLyrics;
-      }
-      updateLyricsUi();
-    } catch {
-      if (state.lyricsSongId === song.id) updateLyricsUi();
-    }
-  }
-
-  function selectSongForPlayer(song, { queueItem = null } = {}) {
-    if (!song) return;
-    lastHandledMediaEndSongId = "";
-    state.currentSongId = song.id;
-    state.currentQueueItemId = queueItem?.id || "";
-    state.currentSinger = queueItem?.singer || "本桌";
-    state.elapsed = 0;
-    state.duration = Number(song.durationSeconds || 1);
-    state.playing = false;
-    state.lyricOffsetSeconds = lyricOffsetForSong(song.id);
-    state.originalMode = Boolean(
-      song.media?.original && !song.media?.accompaniment
-    );
-    loadPlayerMedia(song);
-    loadStoredLyrics(song);
-  }
-
-  function claimCurrentQueueEntry() {
-    if (state.currentQueueItemId) return null;
-    const item = queueEntryForSong(state.currentSongId);
-    if (!item) return null;
-    state.currentQueueItemId = item.id;
-    state.currentSinger = item.singer || "本桌";
-    consumeQueueItemLocally(item.id);
-    renderQueue();
-    return item;
-  }
-
-  function openPlayer() {
-    if (isGuestRoom()) {
-      showToast("这里是手机点歌端", "演唱画面仅在包厢大屏显示。", "warning");
-      return;
-    }
-    const player = $("#karaokePlayer");
-    const song = currentSong();
-    if (!state.playing) claimCurrentQueueEntry();
-    loadPlayerMedia(song);
-    if (state.lyricsSongId !== song?.id) loadStoredLyrics(song);
-    player.hidden = false;
-    requestAnimationFrame(() => {
-      player.classList.add("is-visible");
-      revealPlayerControls();
-    });
-    document.body.style.overflow = "hidden";
-    state.playing = true;
-    playPlayerMedia();
-    updatePlayerUi();
-    const queueItemId = state.currentQueueItemId;
-    sendPlayerControl("play", {
-      songId: song?.id,
-      queueItemId,
-      singer: state.currentSinger,
-      positionSeconds: state.elapsed
-    }).then((payload) => {
-      consumeQueueItemOnLegacyServer(queueItemId, payload);
-    });
-  }
-
-  function closePlayer() {
-    const player = $("#karaokePlayer");
-    clearPlayerControlsAutoHide();
-    setPlayerControlsHidden(false);
-    player.classList.remove("is-visible");
-    window.setTimeout(() => {
-      player.hidden = true;
-      document.body.style.overflow = "";
-    }, 180);
-  }
-
-  function playNextSong({ automatic = false } = {}) {
-    if (isGuestRoom()) return false;
-    const nextEntry = nextPlayableQueueEntry();
-    if (!nextEntry) {
-      if (automatic) return false;
-      showToast("暂无可切换歌曲", "歌单为空，或下一首仍在准备中", "warning");
-      return;
-    }
-    const { item, song } = nextEntry;
-    selectSongForPlayer(song, { queueItem: item });
-    consumeQueueItemLocally(item.id);
-    state.playing = true;
-    playPlayerMedia();
-    updatePlayerUi();
-    const control = {
-      songId: song.id,
-      queueItemId: item.id,
-      singer: item.singer,
-      positionSeconds: 0
-    };
-    if (automatic) {
-      sendPlayerControl("next", control).then((payload) => {
-        consumeQueueItemOnLegacyServer(item.id, payload);
-      });
-      return true;
-    }
-    showToast("已切换下一首", `${song.title} · ${item.singer}`);
-    sendPlayerControl("next", control).then((payload) => {
-      consumeQueueItemOnLegacyServer(item.id, payload);
-    });
-    return true;
-  }
-
-  function replayCurrentSong() {
-    if (isGuestRoom()) return;
-    lastHandledMediaEndSongId = "";
-    state.elapsed = 0;
-    [$("#playerVideo"), $("#playerOriginalAudio"), $("#playerAccompanimentAudio")].forEach((media) => {
-      if (media?.src) media.currentTime = 0;
-    });
-    if (state.playing) playPlayerMedia();
-    updatePlayerUi();
-    showToast("从头再唱", "时间轴已重新对齐");
-    sendPlayerControl("replay");
-  }
-
-  function handleActiveMediaEnded(media) {
-    const activeAudio = activeAudioElement();
-    const video = $("#playerVideo");
-    // In the MV player, the picture is the user-visible clock.  Prefer its
-    // completion too, so a stalled accompaniment track cannot leave the MV
-    // and lyrics on a different timeline.
-    const hasUsableVideo = Boolean(video?.getAttribute("src") && !video.error);
-    if (hasUsableVideo) {
-      if (media !== video) return;
-    } else if (activeAudio?.src) {
-      if (media !== activeAudio) return;
-    } else if (media !== video) {
-      return;
-    }
-
-    const finishedSongId = state.currentSongId;
-    if (!finishedSongId || lastHandledMediaEndSongId === finishedSongId) return;
-    lastHandledMediaEndSongId = finishedSongId;
-
-    // Let the browser finish its media event before replacing the current sources.
-    window.setTimeout(() => {
-      if (state.currentSongId !== finishedSongId) return;
-      if (playNextSong({ automatic: true })) return;
-      state.playing = false;
-      state.elapsed = state.duration;
-      pausePlayerMedia();
-      updatePlayerUi();
-      sendPlayerControl("pause", {
-        songId: finishedSongId,
-        positionSeconds: state.elapsed
-      });
-    }, 0);
-  }
-
   function resetImportDialog() {
     state.importResource = null;
-    state.importSong = null;
     const button = $("#inspectBvidButton");
     if (button) {
-      button.disabled = false;
-      button.textContent = "读取片源信息";
+      button.toggleAttribute("aria-busy", false);
+      button.textContent = "读取视频";
       delete button.dataset.importReady;
     }
     $("#importPreview").hidden = true;
@@ -3171,25 +1468,14 @@
     $("#importOptions").hidden = true;
   }
 
-  function openImportDialog(source = "", remoteSong = null) {
-    if (isGuestRoom()) {
-      showToast("手机点歌无需配置片源", "选择歌曲后，系统会自动准备并加入包厢歌单。", "warning");
-      return;
-    }
+  function openImportDialog() {
     resetImportDialog();
-    state.importSong = remoteSong;
-    $("#bvidInput").value = source || remoteSong?.bvid || "";
-    $("#importTitleInput").value = remoteSong?.cleanTitle || remoteSong?.title || "";
-    $("#importArtistInput").value = remoteSong?.artist || "";
+    $("#bvidInput").value = $("#importTitleInput").value = $("#importArtistInput").value = "";
     $("#importWithVideo").checked = true;
     $("#importPrepareStems").checked = true;
     $("#importEmbeddedLyrics").checked = false;
     openDialog($("#importDialog"));
-    if (source || remoteSong?.bvid) {
-      window.setTimeout(inspectBvid, 80);
-    } else {
-      window.setTimeout(() => $("#bvidInput")?.focus(), 120);
-    }
+    place($("#bvidInput"));
   }
 
   async function inspectBvid() {
@@ -3199,45 +1485,36 @@
       return;
     }
     const button = $("#inspectBvidButton");
+    if (button.hasAttribute("aria-busy")) return;
     const preview = $("#importPreview");
     state.importResource = null;
     delete button.dataset.importReady;
-    button.disabled = true;
+    button.toggleAttribute("aria-busy", true);
     button.textContent = "正在读取…";
     preview.hidden = false;
     $("#importMetadata").hidden = true;
     $("#importOptions").hidden = true;
-    preview.innerHTML = "<span>正在连接 Bilibili 并读取分 P / DASH 档位…</span>";
+    preview.innerHTML = "<span>正在读取视频…</span>";
     try {
       const payload = await requestApi("/api/bilibili/inspect", {
         method: "POST",
         body: JSON.stringify({ source: input, page: 1 })
       });
+      if (input !== $("#bvidInput").value.trim() || activeDialog() !== $("#importDialog")) return;
       state.importResource = payload;
-      const suggestedTitle = state.importSong?.cleanTitle
-        || state.importSong?.title
-        || payload.title
-        || payload.bvid;
-      $("#importTitleInput").value = suggestedTitle;
-      if (!$("#importArtistInput").value) {
-        $("#importArtistInput").value = state.importSong?.artist || "";
-      }
-      preview.innerHTML = `
-        <strong>${encode(payload.title)}</strong>
-        <span>UP · ${encode(payload.owner)} · ${formatTime(payload.duration)} · ${payload.pages || 1} 个分 P</span>
-        <span>${encode(payload.bvid)} · 视频 ${payload.video?.length || 0} 档 · 音频 ${payload.audio?.length || 0} 档</span>
-        <span>${encode(payload.bestVideo || "未获取视频档位")} / ${encode(payload.bestAudio || "自动选择音频")}</span>`;
+      $("#importTitleInput").value = payload.title || payload.bvid;
+      preview.textContent = `${payload.title} · ${payload.owner} · ${formatTime(payload.duration)}`;
       $("#importMetadata").hidden = false;
       $("#importOptions").hidden = false;
       button.textContent = "确认并开始处理";
       button.dataset.importReady = "true";
-      showToast("片源读取成功", "确认后将在后台下载并生成伴奏");
+      place($("#importTitleInput"));
     } catch (error) {
-      preview.innerHTML = `<strong>暂时无法读取</strong><span>${encode(error.message)}</span><span>你仍可在本地服务启动后重试。</span>`;
+      preview.textContent = "请检查视频链接和网络后重试。";
       button.textContent = "重新读取";
-      showToast("片源读取失败", error.message, "warning");
+      showToast("视频读取失败", error.message, "warning");
     } finally {
-      button.disabled = false;
+      button.toggleAttribute("aria-busy", false);
     }
   }
 
@@ -3248,7 +1525,8 @@
       return;
     }
     const button = $("#inspectBvidButton");
-    button.disabled = true;
+    if (button.hasAttribute("aria-busy")) return;
+    button.toggleAttribute("aria-busy", true);
     button.textContent = "正在创建任务…";
     try {
       const payload = await requestApi("/api/imports", {
@@ -3268,30 +1546,24 @@
         (song) => song.bvid !== resource.bvid
       );
       closeDialog($("#importDialog"));
-      navigate(payload.song?.ready ? "library" : "tasks");
+      navigate("library");
       await refreshBootstrap();
       if (payload.song?.ready) {
         showToast("歌曲已经在本地曲库", `${payload.song.title} 可直接演唱`);
       } else {
-        showToast("真实导入任务已创建", "正在后台缓存 B站视频、音频并生成 KTV 音轨");
+        showToast("正在准备", "可在曲库查看进度");
       }
     } catch (error) {
       showToast("无法创建导入任务", error.message, "warning");
-      button.disabled = false;
+      button.toggleAttribute("aria-busy", false);
       button.textContent = "确认并开始处理";
     }
   }
 
   function renderLyricCandidates() {
     const container = $("#lyricsCandidates");
-    if (!container) return;
     if (!state.lyricCandidates.length) {
-      container.innerHTML = `
-        <div class="result-empty compact">
-          <span>词</span>
-          <strong>没有找到可用的同步歌词</strong>
-          <small>可调整为“歌曲名 歌手”后重试；视频自带歌词时无需强行叠加。</small>
-        </div>`;
+      container.textContent = "换个歌名试试，或粘贴带时间的歌词。";
       return;
     }
     container.innerHTML = state.lyricCandidates.map((candidate, index) => {
@@ -3301,19 +1573,10 @@
         .map((line) => line.text)
         .join(" / ");
       return `
-        <article class="lyrics-candidate">
-          <div>
-            <strong>${encode(candidate.title)} · ${encode(candidate.artist || "未知歌手")}</strong>
-            <small>${encode(preview || candidate.album || "已获取歌词文本")}</small>
-            <div class="lyrics-candidate-badges">
-              <span>${encode(candidate.provider)}</span>
-              <span class="${candidate.wordTiming === "source" || candidate.syncType === "word" ? "is-word" : ""}">${syncLabel}</span>
-              <span>匹配 ${Math.round(Number(candidate.matchScore || 0) * 100)}%</span>
-              ${candidate.preferredForKaraoke ? '<span class="is-recommended">逐字优先</span>' : ""}
-              ${candidate.recommended ? '<span class="is-recommended">推荐</span>' : ""}
-              ${candidate.hasTranslation ? "<span>含翻译</span>" : ""}
-            </div>
-          </div>
+        <article>
+          <strong>${encode(candidate.title)} · ${encode(candidate.artist || "未知歌手")}</strong>
+          <small>${encode(preview || candidate.album || "")}</small>
+          <small>${encode([candidate.provider, syncLabel, candidate.recommended && "推荐", candidate.hasTranslation && "含翻译"].filter(Boolean).join(" · "))}</small>
           <button type="button" data-select-lyric="${index}">使用此歌词</button>
         </article>`;
     }).join("");
@@ -3323,18 +1586,18 @@
     const song = state.lyricSong || currentSong();
     const query = ($("#lyricsSearchInput").value || "").trim();
     if (!song || !query) {
-      showToast("请输入歌词关键词", "建议使用“歌曲名 歌手”", "warning");
+      showToast("请输入歌词关键词", "请试试歌名和歌手。", "warning");
       return;
     }
+    if ($("#lyricsSearchButton").hasAttribute("aria-busy")) return;
     const token = ++state.lyricSearchToken;
     const button = $("#lyricsSearchButton");
-    button.disabled = true;
+    button.toggleAttribute("aria-busy", true);
     button.textContent = "搜索中…";
-    $("#lyricsSearchStatus").innerHTML = "<i></i><span>正在并行查询 QQ音乐、网易云音乐和 LRCLIB…</span>";
-    $("#lyricsCandidates").innerHTML = `
-      <div class="search-loading"><div><span></span><strong>正在比对标题、歌手和时长…</strong></div></div>`;
+    setText("#lyricsSearchStatus", "正在查找歌词…");
+    $("#lyricsCandidates").textContent = "";
     try {
-      const params = new URLSearchParams({
+      const params = queryParams({
         q: query,
         title: song.title || "",
         artist: song.artist || "",
@@ -3343,22 +1606,16 @@
       const payload = await requestApi(`/api/lyrics/search?${params}`);
       if (token !== state.lyricSearchToken) return;
       state.lyricCandidates = payload.candidates || [];
-      const failedProviders = Object.keys(payload.providerErrors || {});
-      $("#lyricsSearchStatus").innerHTML = `
-        <i></i><span>找到 ${state.lyricCandidates.length} 个候选；${
-          failedProviders.length
-            ? `${failedProviders.join("、")} 本次不可用，其他词源仍正常。`
-            : "三个词源均已完成。"
-        } 真实逐字时间戳会单独标识；普通歌词按完整行切换显示。</span>`;
+      setText("#lyricsSearchStatus", "找到 " + state.lyricCandidates.length + " 份歌词");
       renderLyricCandidates();
     } catch (error) {
       if (token !== state.lyricSearchToken) return;
       state.lyricCandidates = [];
-      $("#lyricsSearchStatus").innerHTML = `<i></i><span>${encode(error.message)}</span>`;
+      setText("#lyricsSearchStatus", "歌词搜索失败，请重试。");
       renderLyricCandidates();
     } finally {
       if (token === state.lyricSearchToken) {
-        button.disabled = false;
+        button.toggleAttribute("aria-busy", false);
         button.textContent = "搜索";
       }
     }
@@ -3370,7 +1627,7 @@
     if (!song || !candidate) return;
     const button = $(`[data-select-lyric="${index}"]`);
     if (button) {
-      button.disabled = true;
+      button.toggleAttribute("aria-busy", true);
       button.textContent = "保存中…";
     }
     try {
@@ -3395,7 +1652,7 @@
     } catch (error) {
       showToast("歌词保存失败", error.message, "warning");
       if (button) {
-        button.disabled = false;
+        button.toggleAttribute("aria-busy", false);
         button.textContent = "使用此歌词";
       }
     }
@@ -3408,11 +1665,11 @@
     const status = $("#lyricsManualStatus");
     const lyric = (input?.value || "").trim();
     if (!song || !lyric) {
-      showToast("请先粘贴歌词", "支持带行级时间的 LRC 或普通 LRC", "warning");
+      showToast("请先粘贴歌词", "请使用带时间的歌词。", "warning");
       return;
     }
     if (button) {
-      button.disabled = true;
+      button.toggleAttribute("aria-busy", true);
       button.textContent = "解析并保存…";
     }
     if (status) status.textContent = "正在校验行级时间轴…";
@@ -3451,7 +1708,7 @@
       showToast("歌词解析失败", error.message, "warning");
     } finally {
       if (button) {
-        button.disabled = false;
+        button.toggleAttribute("aria-busy", false);
         button.textContent = "保存并使用";
       }
     }
@@ -3464,18 +1721,18 @@
     const status = $("#lyricsProviderJsonStatus");
     const raw = (input?.value || "").trim();
     if (!song || !raw) {
-      showToast("请先粘贴逐字 JSON", "需要包含 lines、words、offset 和 duration", "warning");
+      showToast("请先粘贴逐字歌词", "需要包含每个字的时间", "warning");
       return;
     }
     let wordLyrics;
     try {
       wordLyrics = JSON.parse(raw);
     } catch {
-      showToast("JSON 格式无效", "请粘贴供应商原始返回对象，不要只粘贴截图", "warning");
+      showToast("格式无效", "请粘贴完整的逐字歌词数据", "warning");
       return;
     }
     if (button) {
-      button.disabled = true;
+      button.toggleAttribute("aria-busy", true);
       button.textContent = "正在解析…";
     }
     if (status) status.textContent = "正在转换供应商逐字时间轴…";
@@ -3500,13 +1757,13 @@
         updateLyricsUi();
       }
       closeDialog($("#lyricsDialog"));
-      showToast("逐字歌词已保存", "ZEGO 数据已转换为真实逐字时间轴");
+      showToast("逐字歌词已保存", "将按字显示进度");
     } catch (error) {
       if (status) status.textContent = error.message;
       showToast("逐字歌词解析失败", error.message, "warning");
     } finally {
       if (button) {
-        button.disabled = false;
+        button.toggleAttribute("aria-busy", false);
         button.textContent = "解析并使用";
       }
     }
@@ -3514,20 +1771,19 @@
 
   function openLyricsDialog(song = currentSong()) {
     if (!song) return;
-    if ($("#songDialog")?.open) closeDialog($("#songDialog"));
+
     state.lyricSong = song;
     state.lyricCandidates = [];
     $("#lyricsDialogTitle").textContent = `为《${song.title}》查找歌词`;
     $("#lyricsSearchInput").value = `${song.title} ${song.artist || ""}`.trim();
     $("#lyricsManualInput").value = "";
-    $("#lyricsManualStatus").textContent = "仅使用你有权使用的歌词文件或文本。";
-    $$(".lyrics-manual-import").forEach((item) => item.removeAttribute("open"));
-    $("#lyricsSearchStatus").innerHTML = song.hasEmbeddedLyrics
-      ? "<i></i><span>这个视频已标记为自带歌词；只有需要替换或补充时才选择外部歌词。</span>"
-      : "<i></i><span>普通歌词会按完整行切换显示，不再估算逐字进度。</span>";
-    $("#lyricsCandidates").innerHTML = "";
+    $("#lyricsManualStatus").textContent = "请使用已获授权的歌词。";
+    $("#lyricsProviderJsonInput").value = "";
+    $("#lyricsProviderJsonStatus").textContent = "";
+    setText("#lyricsSearchStatus", "");
+    $("#lyricsCandidates").textContent = "";
     openDialog($("#lyricsDialog"));
-    window.setTimeout(searchLyricsForSong, 80);
+    searchLyricsForSong();
   }
 
   function toggleLyricsVisibility() {
@@ -3545,231 +1801,539 @@
     );
   }
 
-  function bindNavigation() {
-    document.addEventListener("click", (event) => {
-      const target = event.target.closest("[data-view-target]");
-      if (target) {
-        navigate(target.dataset.viewTarget, { focusSearch: target.dataset.viewTarget === "search" });
-      }
-    });
+  function formatTime(totalSeconds) {
+    const safe = Math.max(0, Math.floor(totalSeconds));
+    const minutes = Math.floor(safe / 60);
+    const seconds = safe % 60;
+    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
 
-    $("#mobileMenuButton")?.addEventListener("click", () => {
-      const isOpen = $("#appShell")?.classList.contains("is-menu-open") ?? false;
-      setMobileMenu(!isOpen);
-    });
-    $("#mobileDrawerBackdrop")?.addEventListener("click", closeMobileDrawers);
-    if (typeof mobileDrawerMedia.addEventListener === "function") {
-      mobileDrawerMedia.addEventListener("change", syncMobileDrawers);
-    } else {
-      mobileDrawerMedia.addListener(syncMobileDrawers);
+  function lyricTimingLabel(lyrics) {
+    if (lyrics?.wordTiming === "source" || lyrics?.syncType === "word") {
+      return "逐字同步";
     }
-
-    $("#sourceStatusButton")?.addEventListener("click", () => {
-      navigate("settings");
-      $$(".settings-menu button").forEach((item) => {
-        item.classList.toggle("is-active", item.dataset.settingTarget === "source");
-      });
-      $$(".settings-panel").forEach((panel) => {
-        panel.classList.toggle("is-active", panel.dataset.settingPanel === "source");
-      });
-      refreshBilibiliLoginStatus({ quiet: true }).catch(() => {});
-    });
+    return lyrics?.syncType === "plain" ? "纯文本" : "逐行同步";
   }
 
-  function bindSongInteractions() {
-    document.addEventListener("click", (event) => {
-      const librarySort = event.target.closest("[data-library-sort]");
-      if (librarySort) {
-        event.preventDefault();
-        state.librarySort = librarySort.dataset.librarySort || "recent";
-        state.libraryPage = 1;
-        $$('[data-library-sort]').forEach((button) => {
-          const active = button === librarySort;
-          button.classList.toggle("is-active", active);
-          button.setAttribute("aria-pressed", String(active));
-        });
-        renderLibrary();
-        return;
-      }
-      const libraryPage = event.target.closest("[data-library-page]");
-      if (libraryPage && !libraryPage.disabled) {
-        event.preventDefault();
-        const nextPage = Number(libraryPage.dataset.libraryPage);
-        if (Number.isFinite(nextPage) && nextPage > 0) {
-          state.libraryPage = nextPage;
-          renderLibrary();
-          $("#libraryTitle")?.scrollIntoView({ behavior: "smooth", block: "start" });
-        }
-        return;
-      }
-      const jobAction = event.target.closest("[data-job-action]");
-      if (jobAction) {
-        event.preventDefault();
-        event.stopPropagation();
-        manageImportJob(
-          jobAction.dataset.jobId,
-          jobAction.dataset.jobAction
-        );
-        return;
-      }
-      const deleteSong = event.target.closest("[data-delete-song]");
-      if (deleteSong) {
-        event.preventDefault();
-        event.stopPropagation();
-        deleteLibrarySong(deleteSong.dataset.deleteSong);
-        return;
-      }
-      const remoteAddButton = event.target.closest("[data-add-remote]");
-      if (remoteAddButton) {
-        event.stopPropagation();
-        const song = getRemoteSong(remoteAddButton.dataset.addRemote);
-        if (song) openSongDialog(song);
-        return;
-      }
-      const importButton = event.target.closest("[data-import-source]");
-      if (importButton) {
-        event.stopPropagation();
-        const song = state.remoteSongs.find(
-          (item) => item.bvid === importButton.dataset.importSource
-        );
-        if (isGuestRoom() && song) {
-          openSongDialog(song);
-          return;
-        }
-        openImportDialog(importButton.dataset.importSource, song || null);
-        return;
-      }
-      const addButton = event.target.closest("[data-add-song]");
-      if (addButton) {
-        event.stopPropagation();
-        openSongDialog(addButton.dataset.addSong);
-        return;
-      }
-      const card = event.target.closest("[data-song-card]");
-      if (card) openSongDialog(card.dataset.songCard);
-
-      const remoteCard = event.target.closest("[data-remote-song]");
-      if (remoteCard) {
-        const song = getRemoteSong(remoteCard.dataset.remoteSong);
-        if (song) openSongDialog(song);
-        return;
-      }
-
-      const remove = event.target.closest("[data-remove-queue]");
-      if (remove) removeQueueItem(remove.dataset.removeQueue);
-
-      const move = event.target.closest("[data-move-queue]");
-      if (move) moveQueueItem(move.dataset.moveQueue);
-
-      const artist = event.target.closest("[data-artist]");
-      if (artist) {
-        navigate("search", { focusSearch: true });
-        $("#pageSearchInput").value = artist.dataset.artist;
-        renderSearchResults();
-        scheduleBilibiliSearch({ immediate: true });
-      }
-
-      const query = event.target.closest("[data-query]");
-      if (query) {
-        $("#pageSearchInput").value = query.dataset.query;
-        renderSearchResults();
-        scheduleBilibiliSearch({ immediate: true });
-      }
-
-      const mood = event.target.closest("[data-search-preset]");
-      if (mood) {
-        navigate("search", { focusSearch: true });
-        $("#pageSearchInput").value = mood.dataset.searchPreset;
-        renderSearchResults();
-        scheduleBilibiliSearch({ immediate: true });
-      }
-    });
-
-    document.addEventListener("keydown", (event) => {
-      if (event.target.closest?.("button, input, textarea, select")) return;
-      const card = event.target.closest?.("[data-song-card]");
-      if (card && (event.key === "Enter" || event.key === " ")) {
-        event.preventDefault();
-        openSongDialog(card.dataset.songCard);
-      }
-    });
-
-    $("#confirmAddSongButton")?.addEventListener("click", addSelectedSong);
-    $("#startSongButton")?.addEventListener("click", () => {
-      if (isGuestRoom()) return;
-      const song = state.selectedSong;
-      if (!song?.ready) return;
-      const queueItem = queueEntryForSong(song.id);
-      selectSongForPlayer(song, { queueItem });
-      if (queueItem) consumeQueueItemLocally(queueItem.id);
-      closeDialog($("#songDialog"));
-      openPlayer();
-    });
-    $("#openLyricsButton")?.addEventListener("click", () => {
-      openLyricsDialog(state.selectedSong || currentSong());
-    });
-    $("#singerNameInput")?.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") addSelectedSong();
+  let hintTimer, cardTimer;
+  const controlsHidden = () => $("#karaokePlayer").classList.contains("is-controls-hidden");
+  function clearPlayerControlsAutoHide() {
+    clearTimeout(playerControlsHideTimer);
+    clearTimeout(hintTimer);
+  }
+  function setPlayerControlsHidden(hidden) {
+    const player = $("#karaokePlayer");
+    player.classList.toggle("is-controls-hidden", hidden);
+    player.classList.toggle("show-hint", hidden);
+    $$(".karaoke-topbar,.karaoke-controls", player).forEach(el => {
+      el.inert = hidden;
+      el.setAttribute("aria-hidden", String(hidden));
     });
   }
+  function hidePlayerControls() {
+    clearPlayerControlsAutoHide();
+    if (!state.playerOpen || activeDialog()) return;
+    setPlayerControlsHidden(true);
+    $("#karaokePlayer").focus();
+    hintTimer = setTimeout(() => $("#karaokePlayer").classList.remove("show-hint"), 10000);
+  }
+  function revealPlayerControls(focus = false) {
+    if (!state.playerOpen || activeDialog()) return;
+    clearPlayerControlsAutoHide();
+    if (controlsHidden() || focus) {
+      setPlayerControlsHidden(false);
+      place($("#playerPlayButton"));
+    }
+    playerControlsHideTimer = setTimeout(hidePlayerControls, PLAYER_CONTROLS_IDLE_MS);
+  }
+  function updateCurrentSongUi() {
+    const current = currentSong(), next = nextPlayableQueueEntry();
+    const song = current || next?.song;
+    setText("#nowTitle", song?.title || (state.queue.length ? "歌曲正在准备" : "还没点歌，去点一首"));
+    setText("#nowArtist", song ? `${artist(song)}${current ? "" : " · 待唱"}` : "");
+    setText("#playerSongLabel", current?.title || "");
+    setText("#playerSingerLabel", current ? `${artist(current)} · 演唱人 ${state.currentSinger}` : "");
+    setText(".player-next-meta strong", next ? `${next.song.title} · ${next.item.singer}` : "暂无待唱歌曲");
+    setText("#playerDuration", formatTime(state.duration));
+  }
+  const measure = document.createElement("canvas").getContext("2d");
+  function fitLyrics() {
+    if (!state.playerOpen || !state.lyricsVisible) return;
+    const stage = lyricView.stage;
+    const style = getComputedStyle(stage), width = stage.clientWidth;
+    const size = parseFloat(style.fontSize);
+    measure.font = "700 " + size + "px " + style.fontFamily;
+    for (const slot of lyricView.slots) {
+      const text = slot.line?.text || "";
+      const natural = measure.measureText(text).width || 1;
+      const px = Math.max(15, Math.min(size, size * (width - 6) / natural));
+      slot.element.style.fontSize = px + "px";
+      // An exceptionally long unsplit line can exceed the width even at the
+      // minimum type size. Let it wrap while keeping normal lines staggered.
+      slot.element.classList.toggle("wrap", natural * px / size > width);
+    }
+  }
+  function createLyricView() {
+    const slots = ["#lyricCurrent", "#lyricNext"].map(selector => {
+      const element = $(selector);
+      return {
+        element, text: $("span", element), mask: $(".lyric-mask", element),
+        fill: $(".lyric-fill", element), line: null, active: false, progress: null
+      };
+    });
+    return {
+      stage: $("#lyricsStage"), countdown: $("#lyricCountdown"), dots: 0,
+      button: $("#playerLyricsButton"), slots, lines: [], source: null
+    };
+  }
 
-  function bindSearch() {
-    $("#globalSearch")?.addEventListener("input", (event) => {
-      const value = event.target.value;
-      navigate("search");
-      $("#pageSearchInput").value = value;
-      renderSearchResults();
-      scheduleBilibiliSearch();
-    });
+  function drawLyricSlot(slot, line, active, progress) {
+    if (slot.line !== line) {
+      slot.line = line;
+      const text = line?.text || "";
+      slot.element.dataset.text = text;
+      slot.text.textContent = text;
+      slot.fill.dataset.text = text;
+    }
+    if (slot.active !== active) {
+      slot.active = active;
+      slot.element.classList.toggle("is-active", active);
+    }
+    const value = active ? progress ?? 1 : 0;
+    if (slot.progress === value) return;
+    slot.progress = value;
+    // Equal and opposite translations move the clipping edge over stationary glyphs.
+    const shift = (1 - value) * 100;
+    slot.mask.style.transform = `translate3d(${-shift}%,0,0)`;
+    slot.fill.style.transform = `translate3d(${shift}%,0,0)`;
+  }
 
-    $("#pageSearchInput")?.addEventListener("input", (event) => {
-      if ($("#globalSearch")) $("#globalSearch").value = event.target.value;
-      renderSearchResults();
-      scheduleBilibiliSearch();
-    });
-    $("#pageSearchInput")?.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") scheduleBilibiliSearch({ immediate: true });
-    });
-    $("#pageSearchClear")?.addEventListener("click", () => {
-      $("#pageSearchInput").value = "";
-      if ($("#globalSearch")) $("#globalSearch").value = "";
-      $("#pageSearchInput").focus();
-      clearTimeout(remoteSearchTimer);
-      state.searchRequestToken += 1;
-      state.remoteSongs = [];
-      state.remoteTotal = 0;
-      state.searchLoading = false;
-      state.searchError = "";
-      setSearchConnection("", "输入至少 2 个字，开始搜索 B站");
-      renderSearchResults();
-    });
+  function drawLyrics() {
+    lyricRequest = null;
+    const view = lyricView;
+    const time = engine.getPositionMs() / 1000 + state.lyricOffsetSeconds;
+    const frame = window.KtvPlayback.lyricFrame(view.lines, time);
+    const changed = view.slots[0].line !== frame.left || view.slots[1].line !== frame.right;
+    drawLyricSlot(view.slots[0], frame.left, frame.active === 0, frame.progress);
+    drawLyricSlot(view.slots[1], frame.right, frame.active === 1, frame.progress);
+    if (changed) fitLyrics();
+    const mode = frame.active < 0 ? "waiting" : frame.progress === null ? "line" : "word";
+    if (view.mode !== mode) {
+      view.mode = mode;
+      view.stage.dataset.syncMode = mode;
+    }
+    if (view.dots !== frame.dots) {
+      view.dots = frame.dots;
+      view.countdown.dataset.dots = String(frame.dots);
+    }
+    syncLyricAnimation();
+  }
 
-    $$(".filter-button[data-ready-filter]").forEach((button) => {
-      button.addEventListener("click", () => {
-        state.readyFilter = button.dataset.readyFilter;
-        $$(".filter-button[data-ready-filter]").forEach((item) => item.classList.toggle("is-active", item === button));
-        renderSearchResults();
-      });
-    });
+  function syncLyricAnimation() {
+    const running = state.playerOpen && state.playing && engine.isPlaying() &&
+      state.lyricsVisible && lyricView.lines.length;
+    if (running && lyricRequest === null) lyricRequest = requestAnimationFrame(drawLyrics);
+    if (!running && lyricRequest !== null) {
+      cancelAnimationFrame(lyricRequest);
+      lyricRequest = null;
+    }
+  }
 
-    $$(".category-tab").forEach((button) => {
-      button.addEventListener("click", () => {
-        state.activeCategory = button.dataset.category;
-        $$(".category-tab").forEach((item) => {
-          const active = item === button;
-          item.classList.toggle("is-active", active);
-          item.setAttribute("aria-selected", String(active));
+  function updateLyricsUi() {
+    const view = lyricView;
+    if (view.source !== state.lyrics) {
+      view.source = state.lyrics;
+      view.lines = state.lyrics?.lines?.length ? window.KtvPlayback.prepareLyrics(state.lyrics) : [];
+    }
+    view.button.setAttribute("aria-pressed", String(state.lyricsVisible));
+
+    view.stage.classList.toggle("is-hidden", !state.lyricsVisible || !view.lines.length);
+    $("#lyricsUnavailable").hidden = Boolean(view.lines.length || currentSong()?.hasEmbeddedLyrics);
+    setText("#lyricsUnavailable", state.lyricsLoading ? "正在读取歌词…" : "暂无歌词，在「歌词微调」中选择歌词。");
+    view.button.hidden = !state.lyrics;
+    setText("#playerLyricsButton", state.lyricsVisible ? "隐藏歌词" : "显示歌词");
+    if (state.playerOpen && state.lyricsVisible && view.lines.length) {
+      if (lyricRequest !== null) cancelAnimationFrame(lyricRequest);
+      drawLyrics();
+      fitLyrics();
+    } else syncLyricAnimation();
+  }
+  function updateProgressUi() {
+    const fraction = Math.min(1, Math.max(0, state.elapsed / (state.duration || 1)));
+    const transform = "scaleX(" + fraction + ")";
+    $("#queueProgress").style.transform = transform;
+    $("#playerProgress").style.transform = transform;
+    setText("#playerElapsed", formatTime(state.elapsed));
+  }
+  function updatePlayerUi() {
+    updateProgressUi();
+    for (const id of ["queuePlayButton","playerPlayButton"]) {
+      label(id, state.playing ? "暂停" : "播放", state.playing ? "pause" : "play");
+    }
+    for (const id of ["originalModeButton","playerOriginalButton"]) {
+      const button = document.getElementById(id);
+      const mode = state.originalMode ? "原唱" : "伴奏";
+      if (button.dataset.mode === mode) continue;
+      button.dataset.mode = mode;
+      button.setAttribute("aria-label", "原唱/伴奏，当前" + mode);
+      button.innerHTML = icon("mic") + "<span>" +
+        (state.originalMode ? "<b>原唱</b>/伴奏" : "原唱/<b>伴奏</b>") + "</span>";
+    }
+    updateCurrentSongUi();
+    updateLyricsUi();
+  }
+  function handleEngineEvent(event) {
+    switch (event.type) {
+      case "ready":
+        if (event.durationMs > 0) state.duration = event.durationMs / 1000;
+        $("#karaokePlayer").classList.toggle("has-video", Boolean(event.hasVideo));
+        break;
+      case "position":
+        state.elapsed = event.positionMs / 1000;
+        if (engine.native && state.playing !== event.playing) {
+          state.playing = event.playing;
+          break;
+        }
+        updateProgressUi();
+        syncLyricAnimation();
+        return;
+      case "ended":
+        handleActiveMediaEnded(event.loadId);
+        return;
+      case "error":
+        if (event.fatal) {
+          state.playing = false;
+          state.loadedMediaSignature = "";
+        } else if (engine.native || event.code === "video") {
+          $("#karaokePlayer").classList.remove("has-video");
+        } else {
+          state.originalMode = engine.song.mode === "original";
+        }
+        setText("#diagnostic", event.message || "");
+        showToast(event.fatal ? "播放失败，请按播放重试。" : "部分音轨或画面不可用。", "", "warning");
+        break;
+      case "focus":
+        if (event.state === "lost") state.playing = false;
+        break;
+    }
+    updatePlayerUi();
+  }
+
+  function loadPlayerMedia(song) {
+    if (!songHasPlayableMedia(song)) {
+      if (engine.song) engine.unload();
+      state.loadedMediaSignature = "";
+      state.playing = false;
+      return;
+    }
+    const signature = `${song.id}:${JSON.stringify(song.media)}`;
+    if (state.loadedMediaSignature === signature) return;
+    state.loadedMediaSignature = signature;
+    state.duration = Number(song.durationSeconds || state.duration || 1);
+    state.elapsed = Math.max(0, Math.min(state.elapsed, state.duration));
+    if (!song.media.accompaniment) state.originalMode = true;
+    if (!song.media.original) state.originalMode = false;
+    const video = engine.getCapabilities().video ? song.media.video || null : null;
+    $("#karaokePlayer").classList.toggle("has-video", Boolean(video));
+    engine.load({
+      songId: song.id,
+      original: song.media.original || null,
+      accompaniment: song.media.accompaniment || null,
+      video,
+      positionMs: state.elapsed * 1000,
+      autoplay: state.playing,
+      mode: state.originalMode ? "original" : "accompaniment",
+      volume: state.volume, pitch: state.pitch, tempo: state.tempo, gainDb: song.gainDb || 0
+    });
+    syncLyricAnimation();
+  }
+
+  function playPlayerMedia() {
+    if (!state.loadedMediaSignature) {
+      loadPlayerMedia(currentSong());
+      if (state.lyricsSongId !== state.currentSongId) loadStoredLyrics(currentSong());
+    } else {
+      if (engine.ended) state.elapsed = 0;
+      engine.play();
+    }
+  }
+
+  function pausePlayerMedia() {
+    state.elapsed = engine.getPositionMs() / 1000;
+    engine.pause();
+    syncLyricAnimation();
+  }
+
+  // Songs downloaded before automatic matching get their lyrics on first play.
+  async function matchLyrics(song) {
+    if (song.hasEmbeddedLyrics || isGuestRoom()) return null;
+    try {
+      const payload = await requestApi(
+        `/api/songs/${encodeURIComponent(song.id)}/lyrics/auto`, { method:"POST", body:"{}" }
+      );
+      return payload.lyrics || null;
+    } catch {
+      return null; // Offline is normal. The player still offers manual choice.
+    }
+  }
+  async function loadStoredLyrics(song) {
+    state.lyricsLoading = Boolean(song && state.apiAvailable);
+    state.lyricsSongId = song?.id || "";
+    state.lyrics = null;
+    state.lyricOffsetSeconds = lyricOffsetForSong(song?.id);
+    updateLyricOffsetUi();
+    state.lyricsVisible = false;
+    updateLyricsUi();
+    if (!song || !state.apiAvailable) return;
+    try {
+      const payload = await requestApi(
+        `/api/songs/${encodeURIComponent(song.id)}/lyrics`
+      );
+      if (state.lyricsSongId !== song.id) return;
+      state.lyrics = payload.lyrics || await matchLyrics(song);
+      if (state.lyricsSongId !== song.id) return;
+      state.lyricsVisible = Boolean(state.lyrics) && !song.hasEmbeddedLyrics;
+    } catch {
+      if (state.lyricsSongId === song.id) showToast("歌词读取失败，可在歌词微调中重新选择。");
+    } finally {
+      if (state.lyricsSongId === song.id) {
+        state.lyricsLoading = false;
+        updateLyricsUi();
+      }
+    }
+  }
+
+  // Serialize revisions for rapid remote commands. Do not seek a running
+  // master to its own echoed command position.
+  let playerWrites = Promise.resolve(), pendingControls = 0;
+  function sendPlayerControl(action, extra = {}) {
+    if (!state.apiAvailable || isGuestRoom()) return;
+    const claimed = (action === "play" || action === "next") && extra.queueItemId;
+    if (claimed) startingEntries.add(claimed);
+    pendingControls++;
+    playerWrites = playerWrites.then(async () => {
+      try {
+        const payload = await requestApi(roomApiPath("/player/commands"), {
+          method:"POST", body:JSON.stringify({ action, ...extra, ...roomCommandFields() })
         });
-        renderRecommended();
-      });
-    });
-
-    document.addEventListener("keydown", (event) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        $("#globalSearch")?.focus();
+        const player = payload.player || payload.snapshot?.player;
+        if (player?.songId && player.songId === state.currentSongId && !state.currentQueueItemId) {
+          state.currentQueueItemId = player.queueItemId;
+        }
+        applyRoomCommand(payload, { syncPlayer:false });
+        renderAll();
+      } catch (error) {
+        lastSnapshot = "";
+        reportRoomError(error);
+      } finally {
+        pendingControls--;
+        if (claimed) {
+          startingEntries.delete(claimed);
+          renderQueue();
+        }
       }
     });
+    return playerWrites;
+  }
+  function resetCurrent() {
+    if (engine.song) engine.unload();
+    clearTimeout(cardTimer);
+    $("#nextCard").hidden = true;
+    state.loadedMediaSignature = state.currentSongId = state.currentQueueItemId = state.lyricsSongId = "";
+    state.lyrics = null;
+    state.lyricsVisible = state.playing = false;
+    state.elapsed = state.duration = 0;
+    if (state.playerOpen) {
+      while (activeDialog()) closeDialog(activeDialog());
+      closePlayer();
+    }
+  }
+  function startSong(song, entry, automatic = false, singer = "本桌") {
+    if (!songHasPlayableMedia(song) || isGuestRoom()) return false;
+    if (!state.apiAvailable) {
+      showToast("房间已离线，请先重试。");
+      return false;
+    }
+    const switching = Boolean(currentSong());
+    const fromQueueItemId = state.currentQueueItemId;
+    state.loadedMediaSignature = "";
+    state.currentSongId = song.id;
+    state.currentQueueItemId = entry?.id || "";
+    state.currentSinger = entry?.singer || singer;
+    state.elapsed = 0;
+    state.duration = Number(song.durationSeconds || 0);
+    state.playing = true;
+    loadPlayerMedia(song);
+    loadStoredLyrics(song);
+    renderQueue();
+    updatePlayerUi();
+    sendPlayerControl(switching ? "next" : "play", {
+      songId:song.id, queueItemId:state.currentQueueItemId, singer:state.currentSinger,
+      positionSeconds:0, newStart:!entry, ended:automatic, fromQueueItemId
+    });
+    if (switching) {
+      clearTimeout(cardTimer);
+      setText("#nextCard strong", song.title);
+      setText("#nextCard span", `${artist(song)} · ${state.currentSinger}`);
+      $("#nextCard").hidden = false;
+      cardTimer = setTimeout(() => { $("#nextCard").hidden = true; }, 1800);
+    }
+    return true;
+  }
+  function playNextSong(automatic = false) {
+    const next = nextPlayableQueueEntry();
+    if (next) return startSong(next.song, next.item, automatic);
+    if (!automatic) showToast(state.queue.length ? "歌曲还在准备，请到曲库查看。" : "还没有下一首，去点歌吧。");
+    return false;
+  }
+  function togglePlayback() {
+    if (isGuestRoom()) return;
+    const song = currentSong();
+    if (!song) {
+      if (!playNextSong() && !state.queue.length) navigate("home", { search:true });
+      return;
+    }
+    state.playing = !state.playing;
+    if (state.playing) playPlayerMedia();
+    else pausePlayerMedia();
+    sendPlayerControl(state.playing ? "play" : "pause", {
+      songId:song.id, queueItemId:state.currentQueueItemId, positionSeconds:state.elapsed
+    });
+    updatePlayerUi();
+  }
+  function stopPlayback(finished = false) {
+    if (!currentSong()) return;
+    sendPlayerControl(finished ? "finish" : "stop", { songId:state.currentSongId, queueItemId:state.currentQueueItemId });
+    resetCurrent();
+    renderAll();
+    showToast(finished ? "已唱完，去点下一首吧。" : "已停止播放");
+  }
+  function handleActiveMediaEnded(loadId) {
+    syncLyricAnimation();
+    setTimeout(() => {
+      if (engine.loadId === loadId && engine.ended && !playNextSong(true)) stopPlayback(true);
+    }, 0);
+  }
+  function seekBy(seconds) {
+    if (!currentSong()) return showToast("还没点歌，去点一首。");
+    state.elapsed = Math.max(0, Math.min(state.duration || Infinity, engine.getPositionMs()/1000 + seconds));
+    engine.seekTo(state.elapsed * 1000);
+    updateProgressUi();
+    updateLyricsUi();
+    sendPlayerControl("seek", { positionSeconds:state.elapsed });
+    showToast(formatTime(state.elapsed));
+  }
+  function replayCurrentSong() {
+    if (!currentSong()) return showToast("还没点歌，去点一首。");
+    state.elapsed = 0;
+    engine.seekTo(0);
+    sendPlayerControl("replay");
+    if (!state.playing) togglePlayback();
+    updatePlayerUi();
+  }
+  function toggleOriginalMode() {
+    if (isGuestRoom()) return;
+    const song = currentSong();
+    if (!song) return showToast("请先播放一首歌曲。");
+    const targetOriginal = !state.originalMode;
+    const targetSource = targetOriginal
+      ? song.media?.original
+      : song.media?.accompaniment;
+    if (!targetSource) {
+      showToast(
+        targetOriginal ? "原唱轨尚未就绪" : "伴奏轨尚未就绪",
+        song.status === "downloaded" ? "这首歌只下载了原唱，请重新导入并选择生成伴奏。" : "请在曲库检查歌曲状态。",
+        "warning"
+      );
+      return;
+    }
+    if (engine.song && engine.setMode(targetOriginal ? "original" : "accompaniment") === false) {
+      showToast("该音轨无法播放", "请在曲库确认缓存文件是否完整。", "warning");
+      return;
+    }
+    state.originalMode = targetOriginal;
+    updatePlayerUi();
+    const mode = state.originalMode ? "原唱模式" : "伴奏模式";
+    showToast(`已切换到${mode}`, song.title);
+    sendPlayerControl("mode", { mode: state.originalMode ? "original" : "accompaniment" });
+  }
+
+  function openPlayer() {
+    if (isGuestRoom() || state.playerOpen) return;
+    if (!currentSong() && !playNextSong()) {
+      if (!state.queue.length) navigate("home", { search:true });
+      return;
+    }
+    $("#toastRegion").hidden = true;
+    playerReturnFocus = remember();
+    state.playerOpen = true;
+    $("#karaokePlayer").hidden = false;
+    root.classList.add("singing");
+    root.classList.toggle("is-native-video", Boolean(engine.native));
+    engine.setVideoVisible(true);
+    if (!state.playing) togglePlayback();
+    updatePlayerUi();
+    revealPlayerControls(true);
+  }
+  function closePlayer() {
+    state.playerOpen = false;
+    clearPlayerControlsAutoHide();
+    syncLyricAnimation();
+    engine.setVideoVisible(false);
+    root.classList.remove("singing","is-native-video");
+    $("#karaokePlayer").hidden = true;
+    restore(playerReturnFocus);
+  }
+  function openAdjustment(name) {
+    if (name === "lyrics" && !currentSong()) return;
+    setText("#adjustTitle", { pitch:"升降调", tempo:"速度", lyrics:"歌词微调", volume:"音量" }[name]);
+    $$("[data-adjust]").forEach(el => { el.hidden = el.dataset.adjust !== name; });
+    openDialog($("#adjustDialog"));
+    const group = $("[data-adjust]:not([hidden])");
+    place(focusables(group)[0]);
+  }
+  function bindSoundControls() {
+    const { pitch, tempo } = engine.getCapabilities();
+    const update = () => {
+      const value = `${state.pitch > 0 ? "+" : ""}${state.pitch}`;
+      setText("#pitchLabel", value + " 半音");
+      label("pitchButton", "升降调 " + value);
+      label("playerPitchButton", "升降调 " + value);
+      const percent = Math.round(state.tempo * 100) + "%";
+      setText("#tempoLabel", percent);
+      label("playerTempoButton", "速度 " + percent);
+      label("playerVolumeButton", "音量 " + Math.round(state.volume*100) + "%");
+    };
+    setText("#pitchReason", pitch ? "可升降 6 个半音。" : engine.native ? "当前设备不支持升降调。" : "此浏览器不支持独立升降调。");
+    setText("#tempoReason", tempo ? "左右键调整速度。" : "当前设备不支持变速。");
+    for (const id of ["playerPitchDown","playerPitchUp"]) {
+      const button = document.getElementById(id);
+      button.disabled = !pitch;
+      button.onclick = () => {
+        const step = id === "playerPitchUp" ? 1 : -1;
+        if (state.pitch === step * 6) return showToast(step > 0 ? "已是最高调。" : "已是最低调。");
+        state.pitch += step;
+        engine.setPitch(state.pitch);
+        update();
+      };
+    }
+    $("#playerTempo").disabled = !tempo;
+    $("#playerTempo").oninput = event => {
+      state.tempo = Number(event.target.value) / 100;
+      engine.setTempo(state.tempo);
+      update();
+    };
+    const volumes = $$(".player-volume input,#musicVolumeRange");
+    volumes.forEach(input => input.oninput = () => {
+      state.volume = Number(input.value) / 100;
+      engine.setVolume(state.volume);
+      volumes.forEach(control => {
+        control.value = input.value;
+        $("output", control.parentElement).textContent = input.value + "%";
+      });
+      update();
+    });
+    update();
   }
 
   function bindDialogs() {
@@ -3782,25 +2346,20 @@
         const box = dialog.getBoundingClientRect();
         const outside = event.clientX < box.left || event.clientX > box.right
           || event.clientY < box.top || event.clientY > box.bottom;
-        if (outside) closeDialog(dialog);
+        if (outside && event.target === dialog && event.detail) closeDialog(dialog);
       });
-      dialog.addEventListener("close", () => {
-        if (dialog.id === "bilibiliLoginDialog" && bilibiliLoginActive) {
-          stopBilibiliLoginPolling({ cancel: true }).catch(() => {});
-        }
-      });
+      dialog.addEventListener("close", () => onDialogClosed(dialog));
+      dialog.addEventListener("cancel", event => { event.preventDefault(); closeDialog(dialog); });
     });
 
-    ["#openJoinButton", "#inviteRoomButton", "#roomButton", "#showJoinCodeButton"].forEach((selector) => {
+    ["#openJoinButton", "#showJoinCodeButton"].forEach((selector) => {
       $(selector)?.addEventListener("click", () => {
         updateJoinDialog();
         openDialog($("#joinDialog"));
       });
     });
 
-    ["#importBvidButton", "#newImportButton"].forEach((selector) => {
-      $(selector)?.addEventListener("click", () => openImportDialog());
-    });
+    $("#importBvidButton").onclick = () => openImportDialog();
 
     $("#inspectBvidButton")?.addEventListener("click", (event) => {
       if (event.currentTarget.dataset.importReady === "true") {
@@ -3815,9 +2374,6 @@
       refreshBilibiliLoginStatus().catch(() => {});
     });
     $("#bilibiliLoginRefreshButton")?.addEventListener("click", startBilibiliQrLogin);
-    $("#bilibiliLoginCancelButton")?.addEventListener("click", () => {
-      closeDialog($("#bilibiliLoginDialog"));
-    });
 
     $("#bvidInput")?.addEventListener("input", () => {
       if (!state.importResource) return;
@@ -3853,7 +2409,7 @@
         await navigator.clipboard.writeText(joinUrl);
         showToast("地址已复制", "在同一 Wi‑Fi 的手机浏览器打开即可");
       } catch {
-        showToast("局域网地址", joinUrl);
+        setText(".join-hint","复制失败，请使用二维码。");
       }
     });
   }
@@ -3861,83 +2417,22 @@
   function bindPlayer() {
     const player = $("#karaokePlayer");
     const notePlayerInteraction = () => revealPlayerControls();
-    ["pointerdown", "pointermove", "touchstart", "focusin", "click"].forEach((eventName) => {
+    ["pointermove", "click"].forEach((eventName) => {
       player?.addEventListener(eventName, notePlayerInteraction, { passive: true });
     });
 
-    const video = $("#playerVideo");
-    video?.addEventListener("loadeddata", () => {
-      $("#karaokePlayer").classList.add("has-video");
-      if (Math.abs((video.currentTime || 0) - state.elapsed) > 0.35) {
-        video.currentTime = state.elapsed;
-      }
-      if (state.playing) video.play().catch(() => {});
+    engine = window.KtvPlayback.createPlaybackEngine(window, handleEngineEvent);
+    lyricView = createLyricView();
+    bindSoundControls();
+    window.addEventListener("pagehide", event => {
+      if (!event.persisted && engine.song) engine.unload();
     });
-    video?.addEventListener("timeupdate", () => {
-      if (!isVideoClockActive()) return;
-      if (!Number.isFinite(video.currentTime)) return;
-      state.elapsed = video.currentTime;
-      state.duration = Number.isFinite(video.duration) && video.duration > 0
-        ? video.duration
-        : state.duration;
-      const audio = activeAudioElement();
-      if (audio?.src && Math.abs((audio.currentTime || 0) - state.elapsed) > 0.32) {
-        audio.currentTime = state.elapsed;
-      }
-      updatePlayerUi();
-    });
-    video?.addEventListener("ended", () => handleActiveMediaEnded(video));
-    video?.addEventListener("error", () => {
-      $("#karaokePlayer").classList.remove("has-video");
-    });
-    ["#playerOriginalAudio", "#playerAccompanimentAudio"].forEach((selector) => {
-      const audio = $(selector);
-      audio?.addEventListener("loadedmetadata", () => {
-        if (audio !== activeAudioElement()) return;
-        if (Number.isFinite(audio.duration) && audio.duration > 0) {
-          state.duration = audio.duration;
-        }
-        if (Math.abs((audio.currentTime || 0) - state.elapsed) > 0.35) {
-          audio.currentTime = Math.min(state.elapsed, audio.duration || state.elapsed);
-        }
-        updatePlayerUi();
-      });
-      audio?.addEventListener("timeupdate", () => {
-        if (audio !== activeAudioElement() || !Number.isFinite(audio.currentTime)) return;
-        // When an MV is actually moving, use its clock for the lyric timeline.
-        // Falling back to audio keeps audio-only songs working as before.
-        if (isVideoClockActive()) return;
-        state.elapsed = audio.currentTime;
-        if (Number.isFinite(audio.duration) && audio.duration > 0) {
-          state.duration = audio.duration;
-        }
-        if (video?.src && Math.abs((video.currentTime || 0) - state.elapsed) > 0.32) {
-          video.currentTime = state.elapsed;
-        }
-        updatePlayerUi();
-      });
-      audio?.addEventListener("ended", () => {
-        handleActiveMediaEnded(audio);
-      });
-      audio?.addEventListener("error", () => {
-        if (audio !== activeAudioElement() || !audio.getAttribute("src")) return;
-        if (isVideoClockActive()) {
-          showToast(
-            "伴奏轨不可用",
-            "MV 正在继续播放，歌词将按 MV 时间轴继续同步。",
-            "warning"
-          );
-          return;
-        }
-        state.playing = false;
-        updatePlayerUi();
-        showToast("本地音轨无法播放", "请在任务页确认缓存文件是否完整。", "warning");
-      });
-    });
-    ["#openPlayerButton", "#openPlayerWideButton", "#mobilePlayerButton"].forEach((selector) => {
+    ["#openPlayerButton", "#mobilePlayerButton"].forEach((selector) => {
       $(selector)?.addEventListener("click", openPlayer);
     });
-    $("#closePlayerButton")?.addEventListener("click", closePlayer);
+    $("#closePlayerButton").onclick = closePlayer;
+    $("#playerSearch").onclick = () => { closePlayer(); search(""); };
+    $("#playerQueue").onclick = () => { closePlayer(); navigate("queue"); };
     ["#queuePlayButton", "#playerPlayButton"].forEach((selector) => {
       $(selector)?.addEventListener("click", togglePlayback);
     });
@@ -3951,67 +2446,38 @@
       setLyricOffset(0, { announce: true });
     });
     ["#nextButton", "#playerNextButton"].forEach((selector) => {
-      $(selector)?.addEventListener("click", playNextSong);
+      $(selector)?.addEventListener("click", () => playNextSong());
     });
     ["#replayButton", "#playerReplayButton"].forEach((selector) => {
       $(selector)?.addEventListener("click", replayCurrentSong);
     });
-    const volume = $(".player-volume input");
-    volume?.addEventListener("input", () => {
-      const value = Number(volume.value) / 100;
-      $("#playerOriginalAudio").volume = value;
-      $("#playerAccompanimentAudio").volume = value;
-    });
-    $("#clearQueueButton")?.addEventListener("click", clearQueue);
-    $("#mobileQueueButton")?.addEventListener("click", () => setMobileQueue(true));
-    $("#guestQueueButton")?.addEventListener("click", () => setMobileQueue(true));
-    $("#queueCloseButton")?.addEventListener("click", () => setMobileQueue(false));
 
-    document.addEventListener("keydown", (event) => {
-      if (isGuestRoom()) {
-        if (event.key === "Escape" && document.body.classList.contains("has-mobile-drawer")) {
-          closeMobileDrawers();
-        }
-        return;
-      }
-      if (!$("#karaokePlayer").hidden) revealPlayerControls();
-      if (event.key === "Escape") {
-        const drawerOpen = document.body.classList.contains("has-mobile-drawer");
-        if (drawerOpen) {
-          closeMobileDrawers();
-        } else if (!$("#karaokePlayer").hidden) {
-          closePlayer();
-        }
-      }
-      if (event.code === "Space" && !["INPUT", "TEXTAREA", "BUTTON"].includes(document.activeElement?.tagName)) {
-        event.preventDefault();
-        togglePlayback();
-      }
-    });
-
-    window.setInterval(() => {
-      if (!state.playing || activeAudioElement()?.src || video?.src) return;
-      state.elapsed += 1;
-      if (state.elapsed >= state.duration) state.elapsed = 0;
-      updatePlayerUi();
-    }, 1000);
+    $("#clearQueueButton").onclick = () => editQueue("");
+    $("#pitchButton").onclick = $("#playerPitchButton").onclick = () => openAdjustment("pitch");
+    $("#playerTempoButton").onclick = () => openAdjustment("tempo");
+    $("#playerOffsetButton").onclick = () => openAdjustment("lyrics");
+    $("#playerVolumeButton").onclick = () => openAdjustment("volume");
+    $("#confirmAction").onclick = () => {
+      dialogStack[dialogStack.length-1].confirm(true);
+      closeDialog($("#confirmDialog"));
+    };
+    $("#openLyricsButton").onclick = () => openLyricsDialog(state.selectedSong);
+    const singer = () => $("#singerNameInput").value.trim() || "本桌";
+    $("#confirmAddSongButton").onclick = () => orderSong(state.selectedSong, singer());
+    $("#startSongButton").onclick = () => {
+      closeDialog($("#songDialog"));
+      if (startSong(state.selectedSong, null, false, singer())) openPlayer();
+    };
   }
 
+  function syncSettings() {
+    $$("#themes button").forEach(el => el.setAttribute("aria-pressed", String(el.dataset.palette === root.dataset.preference)));
+    $$("[data-lite-choice]").forEach(el => el.setAttribute("aria-pressed", String(el.dataset.liteChoice === root.dataset.lite)));
+    $$("[data-quality]").forEach(el => el.setAttribute("aria-pressed", String(Number(el.dataset.quality) === state.maxVideoHeight)));
+    setText("#liteStatus", root.classList.contains("lite") ? "已开启，减少动效和阴影。" : "已关闭，使用标准显示。");
+    setText("#about", engine.native ? "使用电视播放器" : "使用浏览器播放器，暂不支持独立升降调。");
+  }
   function bindSettings() {
-    $$(".settings-menu button").forEach((button) => {
-      button.addEventListener("click", () => {
-        $$(".settings-menu button").forEach((item) => item.classList.toggle("is-active", item === button));
-        $$(".settings-panel").forEach((panel) => {
-          panel.classList.toggle("is-active", panel.dataset.settingPanel === button.dataset.settingTarget);
-        });
-        if (button.dataset.settingTarget === "source") {
-          refreshBilibiliLoginStatus({ quiet: true }).catch(() => {});
-        } else if (button.dataset.settingTarget === "storage") {
-          loadStorageVolumes({ quiet: true }).catch(() => {});
-        }
-      });
-    });
-
     $("#refreshStorageButton")?.addEventListener("click", () => {
       loadStorageVolumes().catch(() => {});
     });
@@ -4024,149 +2490,125 @@
       );
     });
 
-    const maxVideoHeight = $("#maxVideoHeightSelect");
-    if (maxVideoHeight) {
-      maxVideoHeight.value = String(activeMaxVideoHeight());
-      maxVideoHeight.addEventListener("change", () => {
-        const value = Number(maxVideoHeight.value);
-        state.maxVideoHeight = [480, 720, 1080].includes(value) ? value : 1080;
-        try {
-          localStorage.setItem(VIDEO_HEIGHT_STORAGE_KEY, String(state.maxVideoHeight));
-        } catch {
-          // 浏览器禁止本地存储时，本次页面会话仍保留这个选择。
-        }
-        showSavedState();
-      });
-    }
-
-    $$(".switch").forEach((button) => {
-      button.addEventListener("click", () => {
-        const enabled = !button.classList.contains("is-on");
-        button.classList.toggle("is-on", enabled);
-        button.setAttribute("aria-checked", String(enabled));
-        showSavedState();
-      });
+    $("#themes").onclick = event => {
+      const button = event.target.closest("button");
+      if (!button) return;
+      if (!window.ktvAppearance("theme", button.dataset.palette)) showToast("主题仅在本次生效。");
+      syncSettings();
+    };
+    $$("[data-lite-choice]").forEach(button => button.onclick = () => {
+      if (!window.ktvAppearance("lite", button.dataset.liteChoice)) showToast("轻量模式仅在本次生效。");
+      syncSettings();
     });
-
-    $$(".segmented-control button").forEach((button) => {
-      button.addEventListener("click", () => {
-        $$("button", button.parentElement).forEach((item) => item.classList.toggle("is-active", item === button));
-        showSavedState();
-      });
+    $$("[data-quality]").forEach(button => button.onclick = () => {
+      state.maxVideoHeight = Number(button.dataset.quality);
+      try { localStorage.setItem(VIDEO_HEIGHT_STORAGE_KEY, button.dataset.quality); }
+      catch { showToast("下载画质仅在本次生效。"); }
+      syncSettings();
     });
-
-    $$('input[type="range"]').forEach((input) => {
-      input.addEventListener("input", () => {
-        const output = input.parentElement?.querySelector("output") || input.closest(".setting-row")?.querySelector("output");
-        if (!output) return;
-        const suffix = input.id === "crossfadeRange" ? " ms" : input.closest(".player-volume") ? "" : "%";
-        output.textContent = `${input.value}${suffix}`;
-        showSavedState();
-      });
-    });
+    syncSettings();
   }
-
-  let saveTimer;
-  function showSavedState() {
-    const element = $("#saveState");
-    if (!element) return;
-    element.innerHTML = "<i></i> 正在保存…";
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      element.innerHTML = "<i></i> 设置已保存";
-    }, 650);
-  }
-
-  function bindMisc() {
-    $("#queueHistoryButton")?.addEventListener("click", () => showToast("已唱记录", "今晚已经唱完 7 首歌"));
-    document.addEventListener("error", (event) => {
+  function bindNavigation() {
+    document.addEventListener("keydown", handleKey, true);
+    // Busy buttons stay focusable until the async operation settles.
+    document.addEventListener("click", event => {
+      if (!event.target.closest("button[aria-busy]")) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
+    document.addEventListener("pointerdown", () => root.classList.remove("remote"), true);
+    document.addEventListener("focusin", event => {
+      if (region(event.target) === $("#main-content") || (!wide.matches && region(event.target) === $("#queuePanel"))) {
+        viewMemory.set(state.activeView, remember());
+      }
+    });
+    document.addEventListener("error", event => {
       const image = event.target;
-      if (!(image instanceof HTMLImageElement)) return;
-      if (image.classList.contains("song-cover-image")) {
-        const container = image.parentElement;
-        container?.classList.remove("has-image");
-        container?.querySelector(".song-cover-overlay")?.remove();
-        image.remove();
-      } else if (image.classList.contains("artist-portrait-image")) {
-        image.remove();
+      if (image.tagName !== "IMG") return;
+      image.hidden = true;
+      if (image.id === "homeQr" || image.matches(".join-qr-image")) {
+        setText(".join-hint","二维码加载失败，请刷新。");
+        setText("#joinSummary","二维码加载失败，点击重试。");
       }
     }, true);
-    $$("[data-artist-initial]").forEach((button) => {
-      button.addEventListener("click", () => {
-        state.activeArtistInitial = button.dataset.artistInitial;
-        $$("[data-artist-initial]").forEach((item) => {
-          const active = item === button;
-          item.classList.toggle("is-active", active);
-          if (active) {
-            item.setAttribute("aria-current", "true");
-          } else {
-            item.removeAttribute("aria-current");
-          }
-        });
-        renderArtists();
-      });
-    });
-  }
-
-  function startTaskPolling() {
-    window.setInterval(() => {
-      if (
-        document.hidden
-        || !state.apiAvailable
-        || !state.tasks.some(
-          (task) => String(task.id).startsWith("job-")
-            && ["waiting", "running"].includes(task.status)
-        )
-      ) {
-        return;
+    $("#searchForm").onsubmit = event => {
+      event.preventDefault();
+      search($("#pageSearchInput").value, true);
+    };
+    const input = $("#pageSearchInput");
+    input.addEventListener("input", event => { if (!event.isComposing) search(input.value); });
+    input.addEventListener("compositionend", () => search(input.value));
+    $("#retryRoom").onclick = bootstrap;
+    $("#librarySort").onclick = () => {
+      const sorts = { recent:"最近添加", title:"按歌名", artist:"按歌手" };
+      const names = Object.keys(sorts);
+      state.librarySort = names[(names.indexOf(state.librarySort) + 1) % names.length];
+      pages.library = 1;
+      label("librarySort", sorts[state.librarySort]);
+      renderLibrary();
+    };
+    $("#appShell").addEventListener("click", event => {
+      const button = event.target.closest("button");
+      if (!button) return;
+      const d = button.dataset;
+      const song = id => getSong(id) || state.remoteSongs.find(item => item.id === id);
+      if (d.viewTarget) navigate(d.viewTarget);
+      else if (d.search !== undefined) search(d.search,true);
+      else if (d.song) openSongDialog(song(d.song));
+      else if (d.order) orderSong(song(d.order));
+      else if (d.deleteSong) deleteLibrarySong(d.deleteSong);
+      else if (d.sing) {
+        const entry = state.queue.find(row => row.id === d.sing);
+        if (entry && startSong(getSong(entry.songId), entry)) openPlayer();
       }
-      refreshBootstrap().catch(() => {});
-    }, 2400);
-  }
-
-  function startRoomPolling() {
-    window.setInterval(() => {
-      if (
-        document.hidden
-        || !state.apiAvailable
-        || roomSocket?.readyState === WebSocket.OPEN
-      ) return;
-      refreshBootstrap().catch(() => {});
-    }, 5000);
-  }
-
-  function configureGuestRoom() {
-    if (!window.location.pathname.startsWith("/room/")) return;
-    document.body.classList.add("is-room-guest");
-    state.readyFilter = "all";
-    $$(".filter-button[data-ready-filter]").forEach((button) => {
-      button.classList.toggle("is-active", button.dataset.readyFilter === "all");
+      else if (d.remove) editQueue(d.remove);
+      else if (d.priority) editQueue(d.priority, true);
+      else if (d.jobAction) manageImportJob(d.jobId,d.jobAction);
+      else if (d.page) {
+        const container = button.parentElement.parentElement;
+        pages[d.page] += Number(d.step);
+        if (d.page === "queue") renderQueue();
+        else renderView();
+        place(focusables(container)[0]);
+      }
     });
-    navigate("search");
-    syncMobileDrawers();
+    function resize() {
+      const saved = remember();
+      if (wide.matches && state.activeView === "queue") state.activeView = "home";
+      displayView();
+      renderView();
+      restore(saved);
+    }
+    wide.addListener(resize);
+    phone.addListener(resize);
+    window.addEventListener("resize", fitLyrics);
   }
-
   function init() {
-    configureTvRemoteNavigation();
+    if (isGuestRoom()) document.body.classList.add("is-room-guest");
+    $$("[data-icon]").forEach(el => el.insertAdjacentHTML("afterbegin",icon(el.dataset.icon)));
     bindNavigation();
-    bindSongInteractions();
-    bindSearch();
     bindDialogs();
     bindPlayer();
     bindSettings();
-    bindMisc();
-    syncMobileDrawers();
+    displayView();
     updateLyricOffsetUi();
-    configureGuestRoom();
-    renderBilibiliAuth();
+    renderAll();
+    if (root.classList.contains("tv")) root.classList.add("remote");
+    place($(".nav-list [aria-current]"));
     bootstrap();
-    startTaskPolling();
-    startRoomPolling();
+    setInterval(() => {
+      if (document.hidden) return;
+      if (!state.apiAvailable) bootstrap();
+      else if (roomSocket?.readyState !== 1 || state.tasks.some(activeTask)) refreshBootstrap().catch(() => {});
+    }, 4000);
+    setInterval(() => {
+      if (!document.hidden && state.apiAvailable && !isGuestRoom() && state.joinExpiresAt <= Date.now() + 5000) updateJoinDialog();
+    }, 10000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) bootstrap();
+    });
+    window.addEventListener("online", bootstrap);
+    window.addEventListener("offline", bootstrap);
   }
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", init, { once: true });
-  } else {
-    init();
-  }
+  init();
 })();

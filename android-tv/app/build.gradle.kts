@@ -1,3 +1,4 @@
+import java.util.Properties
 import org.gradle.api.tasks.Sync
 
 plugins {
@@ -15,7 +16,7 @@ val buildX86Emulator = providers.gradleProperty("easyKtvEmulatorX86")
     ?: false
 // The old official Android 10 TV emulator image is x86-only and has no ARM
 // translation. Keep x86 as an explicit test build so production APKs remain
-// ARM-only; the source-separation JNI libraries are not shipped for x86.
+// ARM-only. The emulator uses vendor/jniLibs/x86.
 val packagedAbis = if (buildX86Emulator) {
     listOf("x86")
 } else {
@@ -49,8 +50,8 @@ android {
         applicationId = "com.dazzlingwuming.easyktv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.8.4"
+        versionCode = 6
+        versionName = "0.9.0"
         testInstrumentationRunner =
             "com.dazzlingwuming.easyktv.benchmark.AacBenchmarkInstrumentation"
 
@@ -76,11 +77,38 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            // The Windows build helper stages sources under an ASCII path. Keep signing
+            // material in the original tree and resolve relative keystore paths there.
+            val local = rootProject.file("signing.properties")
+            val propertiesFile = if (local.isFile) local else {
+                providers.gradleProperty("easyKtvSigningProperties").orNull?.let { rootProject.file(it) }
+            }
+            if (propertiesFile != null) {
+                val owner = Properties()
+                propertiesFile.reader(Charsets.UTF_8).use { owner.load(it) }
+                fun required(name: String) = requireNotNull(owner.getProperty(name)) {
+                    "Missing $name in android-tv/signing.properties"
+                }
+                storeFile = propertiesFile.parentFile.resolve(required("storeFile"))
+                storePassword = required("storePassword")
+                keyAlias = required("keyAlias")
+                keyPassword = required("keyPassword")
+            }
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
+    }
+
     buildTypes {
         debug {
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = false
         }
         release {
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -114,6 +142,11 @@ android {
             )
         }
     }
+}
+
+dependencies {
+    implementation("androidx.media3:media3-exoplayer:1.4.1")
+    testImplementation("junit:junit:4.13.2")
 }
 
 chaquopy {

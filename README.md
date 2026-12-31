@@ -1,5 +1,19 @@
 # KTV 低配版
 
+## 0.9.0
+
+一套界面同时用于电脑、手机和安卓机顶盒（安卓 7 及以上，32 位和 64 位 ARM）。
+
+- 电脑：双击 `启动声屿KTV.bat`，第一次会自动准备运行环境。
+- 安卓：工程在 [android-tv](android-tv/README.md)，机顶盒请安装 `universal` 包。
+- 播放：声音为主时钟，原唱和伴奏平滑切换；安卓端由 Media3 播放，支持升降调。契约见
+  [docs/PLAYER_ENGINE_0_9_CONTRACT.md](docs/PLAYER_ENGINE_0_9_CONTRACT.md)。
+- 歌词：下载后自动匹配，有逐字时间时平滑扫过。
+- 界面：规范见 [docs/UI_DESIGN_0_9.md](docs/UI_DESIGN_0_9.md)。修改 `web/*.js` 后要运行
+  `node tools/build-legacy.js`，更新给安卓 8 老网页内核用的兼容版。
+
+已在安卓 8 电视模拟器和电脑浏览器上测试，尚未在真实机顶盒和手机上验证。麦克风混音尚未实现。
+
 这是面向 2–4 GB 内存设备的 CPU 离线 KTV 音轨预处理原型。当前技术路线已经
 确定：使用 sherpa-onnx 运行 Spleeter 2-stem FP16 小模型，并用 11 秒分块、
 2 秒重叠交叉淡化，把峰值私有内存从约 1.49 GB 降到约 382 MB。

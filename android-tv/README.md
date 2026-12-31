@@ -5,7 +5,13 @@
 
 ## 运行结构
 
-- `MainActivity`：电视横屏 WebView 与遥控器入口。
+- `MainActivity`：电视固定横屏。手机和平板跟随系统旋转设置，旋转时保留 WebView 和播放器，
+  按新窗口的刘海和手势区域调整布局，视频等比居中。
+- `KtvNativePlayer`：0.9.0 起按[播放引擎契约](../docs/PLAYER_ENGINE_0_9_CONTRACT.md)
+  用 Media3 1.4.1 同时预备原唱和伴奏。单轨失败时，另一轨接续播放，本次加载内忽略切回失败轨的请求。
+  发声音轨提供歌词和视频的时钟。静音视频显示在 WebView 下方的 SurfaceView 上，首帧出现后才让 WebView 透明。
+  视频优先硬解，手机和平板可回退到软解。电视仅对尺寸已知且不超过 1280×720（含竖屏等效尺寸）的
+  视频尝试软解。连续两个 2 秒窗口出现停帧、大量丢帧或反复追赶音频时，电视停止软解并继续播放音频。
 - `KtvRuntimeService`：前台常驻服务，启动 APK 内嵌 Python 后端。
 - `AndroidMediaBridge`：使用系统 `MediaExtractor`/`MediaCodec` 完成音频解码和
   96 kbps AAC/M4A 编码，不在 Android 上打包 FFmpeg；0.8.3 起会一次填满当前可用的
@@ -16,7 +22,8 @@
 - 曲库索引：按存储卷分开的 SQLite 文件，留在应用内部私有目录；索引丢失时可从歌曲清单恢复。
 - Cookie、登录临时态、Web 资源和模型：应用私有内部存储。
 
-支持 `arm64-v8a` 和 `armeabi-v7a`，最低 Android 7.0（API 24）。
+支持 `arm64-v8a` 和 `armeabi-v7a`，最低 Android 7.0（API 24）。模拟器单独构建时传入
+`-PeasyKtvEmulatorX86=true`，使用 `vendor/jniLibs/x86`，常规安装包仍只含 ARM 库。
 
 ## 构建
 
@@ -33,7 +40,7 @@
 android-tv/app/build/outputs/apk/debug/app-universal-debug.apk
 android-tv/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
 android-tv/app/build/outputs/apk/debug/app-armeabi-v7a-debug.apk
-android-tv/app/build/outputs/apk/debug/easy-ktv-android16-arm64-v8a-v0.8.4-debug.apk
+android-tv/app/build/outputs/apk/debug/easy-ktv-android16-arm64-v8a-v0.9.0-debug.apk
 ```
 
 `universal` 是兼容两种 ARM 系统的一体包；已知盒子 ABI 时安装对应的小包可以少占空间。
@@ -43,7 +50,30 @@ android-tv/app/build/outputs/apk/debug/easy-ktv-android16-arm64-v8a-v0.8.4-debug
 
 仓库路径包含中文时，脚本会自动复制构建输入到系统临时目录下的纯英文路径，构建结束后再把
 APK 复制回来并清理临时目录，避免 Windows 版 AAPT 读取中文路径失败。脚本还会逐个校验 APK
-签名；构建输出中的 debug 签名适合侧载测试，正式对外分发前应另配长期保管的 release 签名。
+签名。
+
+Debug 和 release 均启用 v1、v2、v3 签名。要覆盖安装原版，在本地创建
+`android-tv/signing.properties`（UTF-8，已忽略），填写原密钥的 `storeFile`、
+`storePassword`、`keyAlias`、`keyPassword`，每行一个 `键=值`。
+`storeFile` 可用绝对路径或相对 `android-tv/` 的路径，Windows 推荐使用正斜杠。
+没有该文件时两个构建类型都使用默认调试密钥，仅适合测试。不要提交密钥和密码。
+
+## 播放验收
+
+在 `android-tv/` 下，`:app:testDebugUnitTest` 覆盖主时钟交接、双轨就绪、单轨故障、等功率淡化、
+视频尺寸、软解降级、视频漂移阈值和同源地址校验。真机还需验证以下场景。
+
+- 分别在准备和播放期间让原唱或伴奏无法读取。检查 `ready` 只发一次，非致命错误的 `code` 对应
+  失败轨（`original` 或 `accompaniment`），播放位置连续。两轨均失败时应收到致命错误。
+- 手机和平板在演唱屏播放时来回旋转，检查页面及播放进度保留，视频比例正确，切歌和退出按钮可触达。
+- 使用缺少硬解码器的片源，检查电视上 720p 软解、1080p 仅播放音频、持续卡顿后停止软解，
+  以及手机上 1080p 软解。另用支持硬解的 1080p 片源确认电视可正常显示。
+- 连续切换原唱和伴奏，同时变调、变速、拖动进度，确认两轨无停顿，歌词不追视频跳动。
+- 打开和退出演唱屏，测试无视频、无伴奏和视频解码失败。确认界面恢复不透明，音频继续。
+- 测试遥控器播放、暂停、下一首、停止和返回，检查来电、拔出耳机、退到后台和活动重建后
+  不会重复发声。只有前台播放时常亮。
+
+## 安装
 
 安装到已开启 USB/网络调试的机顶盒：
 

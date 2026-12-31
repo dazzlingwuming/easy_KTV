@@ -222,6 +222,10 @@ CREATE TABLE IF NOT EXISTS queue_entries (
 CREATE INDEX IF NOT EXISTS queue_entries_room_pending
 ON queue_entries (room_id, status, position, created_at);
 
+CREATE INDEX IF NOT EXISTS queue_entries_sung
+ON queue_entries (room_id, song_id, updated_at)
+WHERE status IN ('singing', 'played', 'finished');
+
 CREATE TABLE IF NOT EXISTS player_state (
     room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,
     status TEXT NOT NULL DEFAULT 'paused',
@@ -1525,9 +1529,20 @@ class LibraryStore:
         history_rows = connection.execute(
             """
             SELECT * FROM queue_entries
-            WHERE room_id = ? AND status <> 'pending'
-            ORDER BY updated_at DESC, created_at DESC
+            WHERE room_id = ? AND status IN ('singing', 'played', 'finished')
+            ORDER BY (status = 'singing') DESC, updated_at DESC, created_at DESC, id DESC
             LIMIT 30
+            """,
+            (room_id,),
+        ).fetchall()
+        # Count starts, including the active entry. A pause/resume, replay
+        # or command retry refers to the same entry. Never count cancellations.
+        ranking_rows = connection.execute(
+            """
+            SELECT song_id, COUNT(*) AS starts, MAX(updated_at) AS latest
+            FROM queue_entries
+            WHERE room_id = ? AND status IN ('singing', 'played', 'finished')
+            GROUP BY song_id ORDER BY starts DESC, latest DESC, song_id
             """,
             (room_id,),
         ).fetchall()
@@ -1556,6 +1571,10 @@ class LibraryStore:
                     viewer_session_id=viewer_session_id,
                 )
                 for row in history_rows
+            ],
+            "ranking": [
+                {"songId": row["song_id"], "count": row["starts"]}
+                for row in ranking_rows
             ],
             "player": self._player_from_row(player),
             "serverTime": int(time.time()),
@@ -2395,7 +2414,7 @@ class LibraryStore:
         """Apply one persisted player command and append a room event.
 
         The player state owns the active queue entry.  Entries remain in the
-        event/history table as ``singing`` / ``played`` rows rather than being
+        history as ``singing``, ``played`` or ``finished`` rows rather than being
         deleted, while snapshots expose only ``pending`` entries as the
         upcoming queue.  That makes a restart or a second display unambiguous.
         """
@@ -2411,6 +2430,8 @@ class LibraryStore:
             "seek",
             "replay",
             "next",
+            "finish",
+            "stop",
         }:
             raise ValueError(f"不支持的播放控制：{normalized_action or action}")
         if not actor:
@@ -2443,6 +2464,14 @@ class LibraryStore:
             player = self._player_from_row(player_row)
             previous_queue_entry_id = str(player["queueItemId"] or "")
             previous_song_id = str(player["songId"] or "")
+            # The next entry is the destination. A delayed media-ended event
+            # must also identify the performance it intends to finish.
+            if (
+                normalized_action == "next"
+                and payload.get("fromQueueItemId")
+                and payload["fromQueueItemId"] != previous_queue_entry_id
+            ):
+                raise ValueError("当前歌曲已切换")
             next_player = dict(player)
             selected_queue_row: sqlite3.Row | None = None
 
@@ -2470,6 +2499,13 @@ class LibraryStore:
                     if player["status"] == "playing"
                     else "playing"
                 )
+            elif normalized_action in {"finish", "stop"}:
+                if (not previous_song_id or song_id != previous_song_id
+                        or (queue_item_id and queue_item_id != previous_queue_entry_id)):
+                    raise ValueError("当前歌曲已切换")
+                next_player.update(
+                    status="paused", songId="", singer="", queueItemId="", positionSeconds=0.0
+                )
             elif normalized_action == "pause":
                 next_player["status"] = "paused"
             elif normalized_action == "mode":
@@ -2496,11 +2532,11 @@ class LibraryStore:
                     next_player["queueItemId"] = queue_item_id
                     next_player["singer"] = selected_queue_row["singer"]
                 elif song_id:
-                    # Hosts may start a locally chosen song that was not first
-                    # added to the queue.  It is still explicit in the room
-                    # event, but has no queue ownership/history entry.
+                    # A direct start gets its own history row without
+                    # changing the pending queue or claiming a guest order.
                     next_player["songId"] = song_id
-                    if normalized_action == "next" or song_id != previous_song_id:
+                    if (normalized_action == "next" or song_id != previous_song_id
+                            or not previous_queue_entry_id or payload.get("newStart") is True):
                         next_player["queueItemId"] = ""
                         next_player["singer"] = (
                             str(payload.get("singer") or "本桌").strip()[:12]
@@ -2514,12 +2550,28 @@ class LibraryStore:
 
             if (
                 "positionSeconds" in payload
-                and normalized_action not in {"next", "seek", "replay"}
+                and normalized_action not in {"next", "seek", "replay", "finish", "stop"}
             ):
                 next_player["positionSeconds"] = self._finite_nonnegative(
                     payload["positionSeconds"],
                     "positionSeconds",
                 )
+
+            if (next_player["songId"] and not next_player["queueItemId"]
+                    and normalized_action in {"play", "next"}):
+                entry_id = f"direct-{uuid.uuid4().hex}"
+                now = time.time()
+                connection.execute(
+                    """
+                    INSERT INTO queue_entries (
+                        id, room_id, song_id, singer, requested_by_session_id,
+                        position, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 0, 'singing', ?, ?)
+                    """,
+                    (entry_id, normalized, next_player["songId"],
+                     next_player["singer"], actor, now, now),
+                )
+                next_player["queueItemId"] = entry_id
 
             current_queue_entry_id = str(next_player["queueItemId"] or "")
             if (
@@ -2529,10 +2581,15 @@ class LibraryStore:
                 connection.execute(
                     """
                     UPDATE queue_entries
-                    SET status = 'played', updated_at = ?
+                    SET status = ?, updated_at = ?
                     WHERE room_id = ? AND id = ? AND status = 'singing'
                     """,
-                    (time.time(), normalized, previous_queue_entry_id),
+                    (
+                        "finished" if normalized_action == "finish" or (
+                            normalized_action == "next" and payload.get("ended") is True
+                        ) else "played",
+                        time.time(), normalized, previous_queue_entry_id,
+                    ),
                 )
             if selected_queue_row is not None:
                 connection.execute(

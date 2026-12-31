@@ -91,6 +91,7 @@ $buildAndroidRoot = $androidRoot
 $sdkForBuild = $SdkDirectory
 $stagingRoot = ""
 $sdkJunction = ""
+$signingArguments = @()
 
 try {
     if (-not (Test-AsciiPath $repoRoot) -or -not (Test-AsciiPath $SdkDirectory)) {
@@ -100,6 +101,10 @@ try {
         New-Item -ItemType Directory -Path $stagingRoot | Out-Null
         $buildRepoRoot = $stagingRoot
         $buildAndroidRoot = Join-Path $stagingRoot "android-tv"
+        $ownerProperties = Join-Path $androidRoot "signing.properties"
+        if (Test-Path -LiteralPath $ownerProperties -PathType Leaf) {
+            $signingArguments = @("-PeasyKtvSigningProperties=$ownerProperties")
+        }
 
         & robocopy.exe `
             $androidRoot `
@@ -111,6 +116,7 @@ try {
             (Join-Path $androidRoot "app\build") `
             /XF `
             "local.properties" `
+            "signing.properties" "*.jks" "*.keystore" `
             /NFL /NDL /NJH /NJS /NP
         if ($LASTEXITCODE -gt 7) {
             throw "Failed to stage the Android project (robocopy exit $LASTEXITCODE)"
@@ -148,12 +154,14 @@ try {
     try {
         if ($env:EASY_KTV_GRADLE) {
             & $env:EASY_KTV_GRADLE `
+                @signingArguments `
                 ":app:assembleDebug" `
                 ":app:assembleDebugAndroidTest" `
                 "--stacktrace" `
                 "--console=plain"
         } else {
             & ".\gradlew.bat" `
+                @signingArguments `
                 ":app:assembleDebug" `
                 ":app:assembleDebugAndroidTest" `
                 "--stacktrace" `
@@ -216,7 +224,7 @@ try {
     $arm64Apk = Join-Path $destinationApkDirectory "app-arm64-v8a-debug.apk"
     $android16PhoneApk = Join-Path (
         $destinationApkDirectory
-    ) "easy-ktv-android16-arm64-v8a-v0.8.4-debug.apk"
+    ) "easy-ktv-android16-arm64-v8a-v0.9.0-debug.apk"
     if (-not (Test-Path -LiteralPath $arm64Apk -PathType Leaf)) {
         throw "Gradle did not produce the expected ARM64 APK: $arm64Apk"
     }
